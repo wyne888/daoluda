@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"D:/X_WorkSpace/skill&plugin/guard/ci_gate.py\" .",
+            "timeout": 120,
+            "statusMessage": "Running local CI guard..."
+          }
+        ]
+      }
+    ]
+  }
+}
