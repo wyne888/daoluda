@@ -163,14 +163,15 @@ class DownloaderApp:
         self._refresh_board()
         self.action.config(text="取消下载")
         self.summary_var.set("正在准备…")
-        self._start_worker(texts, self.dir_var.get())
+        self._start_worker(texts, self.dir_var.get(),
+                           bool(self.mix_var.get()), bool(self.browser_var.get()))
 
-    def _start_worker(self, texts, out):
+    def _start_worker(self, texts, out, whole_mix, show_browser):
         def work():
             try:
                 dydown.run_batch(texts, out=out,
-                                 whole_mix=bool(self.mix_var.get()),
-                                 show_browser=bool(self.browser_var.get()),
+                                 whole_mix=whole_mix,
+                                 show_browser=show_browser,
                                  report=self._emit, cancelled=self.cancel_event.is_set)
             except dydown.Cancelled:
                 self._emit("cancelled")
