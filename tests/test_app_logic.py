@@ -90,3 +90,14 @@ def test_board_cancel_pending_twice_is_stable():
     board.cancel_pending()
     board.cancel_pending()
     assert board.rows[0].status == CANCELLED
+
+
+def test_single_instance_lock_is_exclusive():
+    from dydown_app import _acquire_single_instance
+
+    first = _acquire_single_instance()
+    assert first is not None
+    try:
+        assert _acquire_single_instance() is None
+    finally:
+        first.close()

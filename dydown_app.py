@@ -1,5 +1,6 @@
 import os
 import queue
+import socket
 import struct
 import threading
 import tkinter as tk
@@ -13,6 +14,7 @@ from app_logic import (ConfigStore, TaskBoard, CANCELLED, DONE, DOWNLOADING,
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 ICON_PATH = os.path.join(APP_DIR, "icon.ico")
+INSTANCE_PORT = 47615
 
 STATUS_COLORS = {
     QUEUED: "#8a8f98",
@@ -243,11 +245,43 @@ class DownloaderApp:
             self.cancel_event.set()
         self.root.destroy()
 
+    def _raise_to_front(self):
+        self.root.lift()
+        self.root.focus_force()
+        self.root.attributes("-topmost", True)
+        self.root.after(200, lambda: self.root.attributes("-topmost", False))
+
+
+def _acquire_single_instance():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", INSTANCE_PORT))
+        sock.listen(1)
+        return sock
+    except OSError:
+        sock.close()
+        return None
+
+
+def _report_already_running():
+    root = tk.Tk()
+    root.withdraw()
+    messagebox.showinfo("抖音下载器", "下载器已经在运行了。请看任务栏，窗口图标会闪。")
+    root.destroy()
+
 
 def main():
-    root = tk.Tk()
-    DownloaderApp(root)
-    root.mainloop()
+    guard = _acquire_single_instance()
+    if guard is None:
+        _report_already_running()
+        return
+    try:
+        root = tk.Tk()
+        app = DownloaderApp(root)
+        app._raise_to_front()
+        root.mainloop()
+    finally:
+        guard.close()
 
 
 if __name__ == "__main__":
