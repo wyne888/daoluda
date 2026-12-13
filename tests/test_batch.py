@@ -120,3 +120,13 @@ def test_run_batch_cancelled_before_first_download(tmp_path, range_server):
     assert summary["targets"] == 1
     assert summary["ok"] == 0
     assert list(tmp_path.iterdir()) == []
+
+
+def test_run_batch_cancelled_during_resolve_reports_no_no_targets(tmp_path):
+    rep = RecordingReporter()
+    summary = dydown.run_batch(["一句话里没有链接"], out=str(tmp_path),
+                               bootstrap=FakeSession(), report=rep,
+                               cancelled=lambda: True)
+    assert summary["targets"] == 0
+    events = [name for name, _ in rep.events]
+    assert "no_targets" not in events

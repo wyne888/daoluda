@@ -393,6 +393,8 @@ def run_batch(items, out="downloads", workers=4, whole_mix=False, show_browser=F
             rep("unrecognized", text=text, note=note)
             continue
         targets.append((aid, text))
+    if is_cancelled():
+        return {"targets": len(targets), "ok": 0, "skip": 0, "fail": 0}
     if not targets:
         rep("no_targets", reason="输入的都不是可识别的抖音作品链接")
         return {"targets": 0, "ok": 0, "skip": 0, "fail": 0}

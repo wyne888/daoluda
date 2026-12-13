@@ -6,8 +6,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import dydown
-from app_logic import (ConfigStore, TaskBoard, DONE, DOWNLOADING, FAILED,
-                       QUEUED, RESOLVING, SKIPPED, looks_like_douyin,
+from app_logic import (ConfigStore, TaskBoard, CANCELLED, DONE, DOWNLOADING,
+                       FAILED, QUEUED, RESOLVING, SKIPPED, looks_like_douyin,
                        read_clipboard_safe)
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +21,7 @@ STATUS_COLORS = {
     DONE: "#1a7f37",
     FAILED: "#d1242f",
     SKIPPED: "#8a8f98",
+    CANCELLED: "#8a8f98",
 }
 
 
@@ -56,6 +57,7 @@ class DownloaderApp:
         self.worker = None
         self.cancel_event = threading.Event()
         self.board = None
+        self._engine_failed = False
         self._build()
         self._fill_from_clipboard()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -159,6 +161,7 @@ class DownloaderApp:
             return
         self._persist_options()
         self.cancel_event.clear()
+        self._engine_failed = False
         self.board = TaskBoard(texts)
         self._refresh_board()
         self.action.config(text="取消下载")
@@ -201,13 +204,20 @@ class DownloaderApp:
     def _handle(self, event, **fields):
         if event == "worker_exit":
             if self.cancel_event.is_set():
+                if self.board:
+                    self.board.cancel_pending()
                 self.summary_var.set("已取消")
+            elif self._engine_failed:
+                pass
             elif self.board:
                 self.summary_var.set(self.board.summary() + "　保存于 " + self.dir_var.get())
             self.action.config(text="开始下载", state="normal")
         elif event == "cancelled":
+            if self.board:
+                self.board.cancel_pending()
             self.summary_var.set("已取消")
         elif event == "engine_fail":
+            self._engine_failed = True
             reason = fields.get("reason", "")
             hint = "勾选「显示浏览器窗口」再试一次" if "secsdk" in reason else "稍后再试"
             self.summary_var.set("出错了：%s" % reason[:80])

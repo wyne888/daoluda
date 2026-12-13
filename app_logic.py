@@ -12,6 +12,7 @@ DOWNLOADING = "下载中"
 DONE = "已完成"
 FAILED = "失败"
 SKIPPED = "已跳过"
+CANCELLED = "已取消"
 
 
 def looks_like_douyin(text):
@@ -135,8 +136,20 @@ class TaskBoard:
         elif event == "batch_done":
             self._finish_current()
 
+    def cancel_pending(self):
+        row = self.current
+        if row and row.status in (RESOLVING, DOWNLOADING):
+            row.status = CANCELLED
+            row.detail = "已取消下载"
+        self.current = None
+        for r in self.rows:
+            if r.status == QUEUED:
+                r.status = SKIPPED
+                if not r.detail:
+                    r.detail = "已取消"
+
     def summary(self):
         ok = sum(1 for r in self.rows if r.status == DONE)
         bad = sum(1 for r in self.rows if r.status == FAILED)
-        skp = sum(1 for r in self.rows if r.status == SKIPPED)
+        skp = sum(1 for r in self.rows if r.status in (SKIPPED, CANCELLED))
         return "完成 %d  失败 %d  跳过 %d" % (ok, bad, skp)

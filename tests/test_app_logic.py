@@ -1,4 +1,4 @@
-from app_logic import (DONE, FAILED, QUEUED, RESOLVING, SKIPPED,
+from app_logic import (CANCELLED, DONE, FAILED, QUEUED, RESOLVING, SKIPPED,
                        ConfigStore, TaskBoard, looks_like_douyin)
 
 
@@ -72,3 +72,21 @@ def test_board_mix_info_updates_detail():
     board.on_event("resolving", aweme_id="7301234567890123456")
     board.on_event("mix_info", label="我的合集", count=12)
     assert "我的合集" in board.rows[0].detail
+
+
+def test_board_cancel_pending_marks_inflight_and_queued():
+    board = TaskBoard(["https://www.douyin.com/video/7301234567890123456", "第二行"])
+    board.on_event("resolving", aweme_id="7301234567890123456")
+    board.on_event("progress", name="a.mp4", done=42, total=100)
+    board.cancel_pending()
+    assert board.rows[0].status == CANCELLED
+    assert board.rows[1].status == SKIPPED
+    assert board.summary() == "完成 0  失败 0  跳过 2"
+
+
+def test_board_cancel_pending_twice_is_stable():
+    board = TaskBoard(["https://www.douyin.com/video/7301234567890123456"])
+    board.on_event("resolving", aweme_id="7301234567890123456")
+    board.cancel_pending()
+    board.cancel_pending()
+    assert board.rows[0].status == CANCELLED
