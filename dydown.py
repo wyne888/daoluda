@@ -76,6 +76,36 @@ def resolve_id(text, sess):
     return None, None
 
 
+class Cancelled(Exception):
+    pass
+
+
+def _silent(event, **fields):
+    return None
+
+
+def _default_report(event, **fields):
+    if event == "unrecognized":
+        print("跳过：%s -> %s" % (fields.get("note") or "识别不到作品 ID", fields["text"][:70]))
+    elif event == "no_targets":
+        print(fields["reason"])
+    elif event == "resolving":
+        print("解析 %s ..." % fields["aweme_id"])
+    elif event == "mix_info":
+        print("  合集《%s》共 %s P" % ((fields["label"] or "")[:24], fields["count"]))
+    elif event == "mix_skip":
+        print("  跳过 %s: %s" % (fields["aweme_id"], fields["reason"]))
+    elif event == "item_skip":
+        print("  已存在 %.1f MB  %s" % (fields["size"] / 1048576.0, fields["name"]))
+    elif event == "item_done":
+        print("  完成 %.1f MB  %s" % (fields["size"] / 1048576.0, fields["name"]))
+    elif event == "item_fail":
+        print("  下载失败 %s: %s" % (fields["name"], fields["reason"]))
+    elif event == "batch_done":
+        print("\n新增 %d，已存在跳过 %d，失败 %d，输出目录：%s"
+              % (fields["ok"], fields["skip"], fields["fail"], os.path.abspath(fields["out"])))
+
+
 class Signer:
     """取数据这一跳必须发生在活的浏览器页面里：secsdk 劫持 fetch 并给每次请求签一个一次性 nonce，
     签名离开该会话后服务端只回空 body 或反爬 HTML（已实测）。"""
@@ -172,7 +202,7 @@ def iter_detail_media(detail):
         yield {"url": vid[0], "ext": vid[1], "tag": "video", "desc": desc or "视频"}
 
 
-def iter_media(signer, detail, want_mix):
+def iter_media(signer, detail, want_mix, report=_silent):
     """一个 detail 接口就够覆盖视频/图文/合集三种形态（实测返回体含 images/original_images/mix_info）。
     生成器是刻意的：直链带过期时间，必须临取临下，不能整串枚举完再下载。"""
     aweme_id = str(detail.get("aweme_id"))
@@ -185,17 +215,17 @@ def iter_media(signer, detail, want_mix):
         yield m, aweme_id
     mix = detail.get("mix_info") or {}
     if want_mix and mix.get("mix_id"):
-        yield from iter_mix(signer, mix["mix_id"], aweme_id, mix.get("mix_name") or "合集")
+        yield from iter_mix(signer, mix["mix_id"], aweme_id, mix.get("mix_name") or "合集", report)
 
 
-def iter_mix(signer, mix_id, primary_id, label):
+def iter_mix(signer, mix_id, primary_id, label, report=_silent):
     cursor, seen, announced = 0, {primary_id}, False
     for _ in range(40):
         p = dict(BASE_PARAMS)
         p.update({"mix_id": mix_id, "cursor": cursor, "count": 20})
         j = signer.get_json(MIX_API, p)
         if not announced and j.get("aweme_count"):
-            print("  合集《%s》共 %s P" % ((label or "")[:24], j["aweme_count"]))
+            report("mix_info", label=label, count=j["aweme_count"])
             announced = True
         lst = j.get("aweme_list") or []
         for aw in lst:
@@ -209,7 +239,7 @@ def iter_mix(signer, mix_id, primary_id, label):
             try:
                 d = (signer.get_json(DETAIL_API, mp) or {}).get("aweme_detail") or {}
             except Exception as e:
-                print("  跳过 %s: %s" % (mid, e))
+                report("mix_skip", aweme_id=mid, reason=str(e))
                 continue
             for m in iter_detail_media(d):
                 if m["ext"] == ".mp4":
@@ -247,7 +277,7 @@ class Downloader:
             return int(cr.rsplit("/", 1)[1])
         return int(r.headers.get("Content-Length") or 0)
 
-    def _slice(self, url, path, lo, hi, base):
+    def _slice(self, url, path, lo, hi, base, tick=None, cancelled=None):
         want = hi - lo + 1
         hdr = {"Range": "bytes=%d-%d" % (lo, hi)}
         got, err = 0, None
@@ -261,10 +291,16 @@ class Downloader:
                     with open(path, "rb+") as f:
                         f.seek(base + lo)
                         for chunk in r.iter_content(1024 * 512):
+                            if cancelled is not None and cancelled():
+                                raise Cancelled()
                             f.write(chunk)
                             got += len(chunk)
+                            if tick is not None:
+                                tick(got)
                 err = None
                 break
+            except Cancelled:
+                raise
             except Exception as e:
                 err = e
                 got = 0
@@ -275,16 +311,23 @@ class Downloader:
             raise RuntimeError("分片 %d-%d 只拿到 %d 字节" % (lo, hi, got))
         return got
 
-    def fetch(self, url, path):
+    def fetch(self, url, path, on_bytes=None, cancelled=None):
         """先写 .part，字节数校验通过才改名成正式文件：预分配会让中断的半成品
         看起来和成品一样大，靠大小判断续跑会把坏文件当成已下完。"""
         total = self._total(url)
         if not total:
+            got = 0
             with self.s.get(url, stream=True, timeout=120) as r:
                 r.raise_for_status()
+                total = int(r.headers.get("Content-Length") or 0)
                 with open(path, "wb") as f:
                     for c in r.iter_content(1024 * 1024):
+                        if cancelled is not None and cancelled():
+                            raise Cancelled()
                         f.write(c)
+                        got += len(c)
+                        if on_bytes is not None:
+                            on_bytes(got, total)
             return os.path.getsize(path), False
         if os.path.exists(path) and os.path.getsize(path) == total:
             return total, True
@@ -294,9 +337,22 @@ class Downloader:
         n = self.workers if total > 8 * 1024 * 1024 else 1
         step = (total + n - 1) // n
         bounds = [(i * step, min(total - 1, (i + 1) * step - 1)) for i in range(n)]
+        parts = {}
+
+        def tick(i):
+            def update(got_i):
+                parts[i] = got_i
+                if on_bytes is not None:
+                    on_bytes(sum(parts.values()), total)
+            return update
+
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=n) as ex:
-                done = sum(ex.map(lambda b: self._slice(url, tmp, b[0], b[1], 0), bounds))
+                futs = [ex.submit(self._slice, url, tmp, b[0], b[1], 0, tick(i), cancelled)
+                        for i, b in enumerate(bounds)]
+                done = 0
+                for fu in futs:
+                    done += fu.result()
             if done != total:
                 raise RuntimeError("字节数不符：%d/%d" % (done, total))
             os.replace(tmp, path)
@@ -311,6 +367,82 @@ def safe_name(text, aweme_id, tag, ext, index=0):
     stem = BAD_NAME.sub("", text or "").replace("\n", " ").strip()[:60].rstrip(". ") or "douyin"
     suffix = ("-" + str(index)) if index else ""
     return "%s%s_%s%s%s" % (stem, suffix, str(aweme_id)[-8:], tag if tag != "video" else "", ext)
+
+
+def run_batch(items, out="downloads", workers=4, whole_mix=False, show_browser=False,
+              report=None, cancelled=None, bootstrap=None, signer_factory=None):
+    """逐条解析并下载；report 汇报进度事件，cancelled() 返回 True 时尽快停止。
+    返回 {'targets', 'ok', 'skip', 'fail'}。"""
+    rep = report or _default_report
+    is_cancelled = cancelled or (lambda: False)
+    os.makedirs(out, exist_ok=True)
+    if bootstrap is None:
+        bootstrap = requests.Session()
+        bootstrap.headers.update({"User-Agent": UA})
+
+    targets = []
+    for text in items:
+        if is_cancelled():
+            break
+        aid, note = None, None
+        try:
+            aid, _via = resolve_id(text, bootstrap)
+        except SystemExit as e:
+            aid, note = None, str(e)
+        if not aid:
+            rep("unrecognized", text=text, note=note)
+            continue
+        targets.append((aid, text))
+    if not targets:
+        rep("no_targets", reason="输入的都不是可识别的抖音作品链接")
+        return {"targets": 0, "ok": 0, "skip": 0, "fail": 0}
+
+    ok = skip = fail = 0
+    factory = signer_factory or Signer
+    with factory(headless=not show_browser) as signer, Downloader(workers) as dl:
+        for aid, text in targets:
+            if is_cancelled():
+                break
+            p = dict(BASE_PARAMS)
+            p.update({"aweme_id": aid, "request_source": "600", "origin_type": "video_page"})
+            rep("resolving", aweme_id=aid)
+            seen_idx = {}
+            try:
+                j = signer.get_json(DETAIL_API, p)
+                detail = j.get("aweme_detail")
+                if not detail:
+                    raise RuntimeError("接口无数据 status_code=%s（私密/已删除/仅好友可见？）" % j.get("status_code"))
+                for m, src_id in iter_media(signer, detail, whole_mix, rep):
+                    if is_cancelled():
+                        raise Cancelled()
+                    seen_idx[src_id] = seen_idx.get(src_id, 0) + 1
+                    idx = seen_idx[src_id]
+                    name = safe_name(m["desc"], src_id, m["tag"], m["ext"], idx if idx > 1 else 0)
+                    path = os.path.join(out, name)
+                    try:
+                        size, already = dl.fetch(
+                            m["url"], path,
+                            on_bytes=lambda d, t, _n=name: rep("progress", name=_n, done=d, total=t),
+                            cancelled=is_cancelled)
+                        if already:
+                            skip += 1
+                            rep("item_skip", name=name, size=size)
+                        else:
+                            ok += 1
+                            rep("item_done", name=name, size=size)
+                    except Cancelled:
+                        raise
+                    except Exception as e:
+                        fail += 1
+                        rep("item_fail", name=name, reason=str(e))
+            except Cancelled:
+                raise
+            except Exception as e:
+                fail += 1
+                rep("item_fail", name=str(aid), reason=str(e))
+
+    rep("batch_done", ok=ok, skip=skip, fail=fail, out=os.path.abspath(out))
+    return {"targets": len(targets), "ok": ok, "skip": skip, "fail": fail}
 
 
 def main():
@@ -334,54 +466,11 @@ def main():
     if not items:
         ap.error("没有输入链接")
 
-    os.makedirs(args.out, exist_ok=True)
-    bootstrap = requests.Session()
-    bootstrap.headers.update({"User-Agent": UA})
-
-    targets = []
-    for text in items:
-        aid, via = resolve_id(text, bootstrap)
-        if not aid:
-            print("跳过：识别不到作品 ID ->", text[:70])
-            continue
-        targets.append((aid, via, text))
-    if not targets:
-        raise SystemExit("输入的都不是可识别的抖音作品链接")
-
-    ok = skip = fail = 0
-    with Signer(headless=not args.show_browser) as signer, Downloader(args.workers) as dl:
-        for aid, via, text in targets:
-            p = dict(BASE_PARAMS)
-            p.update({"aweme_id": aid, "request_source": "600", "origin_type": "video_page"})
-            print("解析 %s ..." % aid)
-            seen_idx = {}
-            try:
-                j = signer.get_json(DETAIL_API, p)
-                detail = j.get("aweme_detail")
-                if not detail:
-                    raise RuntimeError("接口无数据 status_code=%s（私密/已删除/仅好友可见？）" % j.get("status_code"))
-                for m, src_id in iter_media(signer, detail, args.whole_mix):
-                    seen_idx[src_id] = seen_idx.get(src_id, 0) + 1
-                    idx = seen_idx[src_id]
-                    name = safe_name(m["desc"], src_id, m["tag"], m["ext"], idx if idx > 1 else 0)
-                    path = os.path.join(args.out, name)
-                    try:
-                        size, already = dl.fetch(m["url"], path)
-                        if already:
-                            skip += 1
-                            print("  已存在 %.1f MB  %s" % (size / 1048576.0, name))
-                        else:
-                            ok += 1
-                            print("  完成 %.1f MB  %s" % (size / 1048576.0, name))
-                    except Exception as e:
-                        fail += 1
-                        print("  下载失败 %s: %s" % (name, e))
-            except Exception as e:
-                fail += 1
-                print("失败 %s: %s" % (aid, e))
-    print("\n新增 %d，已存在跳过 %d，失败 %d，输出目录：%s"
-          % (ok, skip, fail, os.path.abspath(args.out)))
-    return 0 if not fail else 1
+    summary = run_batch(items, out=args.out, workers=args.workers,
+                        whole_mix=args.whole_mix, show_browser=args.show_browser)
+    if summary["targets"] == 0:
+        return 1
+    return 0 if not summary["fail"] else 1
 
 
 if __name__ == "__main__":
