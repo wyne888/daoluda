@@ -28,8 +28,8 @@ fn find_rc_exe() -> Option<PathBuf> {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/dydown.ico");
-    let icon = "assets/dydown.ico";
+    println!("cargo:rerun-if-changed=assets/daoluda.ico");
+    let icon = "assets/daoluda.ico";
     if !Path::new(icon).is_file() {
         return;
     }
@@ -52,6 +52,6 @@ fn main() {
         .status()
         .is_ok_and(|s| s.success());
     if ok && res_dst.is_file() {
-        println!("cargo:rustc-link-arg-bin=dydown={}", res_dst.display());
+        println!("cargo:rustc-link-arg-bin=daoluda={}", res_dst.display());
     }
 }

@@ -35,6 +35,7 @@ pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_DROPFILES: u32 = 0x0233;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_APP_EVENT: u32 = 0x8001;
 pub const GWLP_USERDATA: i32 = -21;
@@ -58,6 +59,11 @@ pub const SWP_NOZORDER: u32 = 0x0004;
 pub const TME_LEAVE: u32 = 0x0002;
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 pub const DWMWA_CAPTION_COLOR: u32 = 35;
+const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+const OFN_EXPLORER: u32 = 0x0008_0000;
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
@@ -87,6 +93,32 @@ pub struct BrowseInfoW {
     pub owner: Hwnd, pub root: *mut c_void, pub display: *mut u16, pub title: *const u16,
     pub flags: u32, pub cb: *mut c_void, pub lparam: isize, pub image: i32,
 }
+#[repr(C)]
+struct OpenFileNameW {
+    struct_size: u32,
+    hwnd_owner: Hwnd,
+    h_instance: Hinstance,
+    filter: *const u16,
+    custom_filter: *mut u16,
+    max_custom_filter: u32,
+    filter_index: u32,
+    file: *mut u16,
+    max_file: u32,
+    file_title: *mut u16,
+    max_file_title: u32,
+    initial_dir: *const u16,
+    title: *const u16,
+    flags: u32,
+    file_offset: u16,
+    file_ext: u16,
+    def_ext: *const u16,
+    cust_data: isize,
+    hook: *mut c_void,
+    template_name: *const u16,
+    pv_reserved: *mut c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -104,6 +136,13 @@ extern "system" {
     pub fn SHBrowseForFolderW(bi: *mut BrowseInfoW) -> *mut c_void;
     pub fn SHGetPathFromIDListW(pidl: *mut c_void, path: *mut u16) -> i32;
     pub fn ShellExecuteW(h: Hwnd, op: *const u16, file: *const u16, p: *const u16, d: *const u16, show: i32) -> isize;
+    pub fn DragAcceptFiles(hwnd: Hwnd, accept: i32);
+    pub fn DragQueryFileW(hdrop: *mut c_void, index: u32, file: *mut u16, cch: u32) -> u32;
+    pub fn DragFinish(hdrop: *mut c_void);
+}
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
 }
 #[link(name = "dwmapi")]
 extern "system" {
@@ -237,4 +276,83 @@ pub fn pick_folder(hwnd: Hwnd) -> Option<String> {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(String::from_utf16_lossy(&buf[..len]))
     }
+}
+
+pub fn pick_media_files(hwnd: Hwnd, initial_dir: &str) -> Vec<String> {
+    let filter: Vec<u16> = "音视频文件 (*.mp4;*.m4a;*.mp3;*.aac;*.mkv;*.mov;*.webm;*.wav)\0*.mp4;*.m4a;*.mp3;*.aac;*.mkv;*.mov;*.webm;*.wav\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = wide("选择要提取字幕的本地音视频（可多选）");
+    let init = if !initial_dir.trim().is_empty() && std::path::Path::new(initial_dir).is_dir() {
+        Some(wide(initial_dir))
+    } else {
+        None
+    };
+    let mut buf = vec![0u16; 32_768];
+    let mut ofn = OpenFileNameW {
+        struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: hwnd,
+        h_instance: ptr::null_mut(),
+        filter: filter.as_ptr(),
+        custom_filter: ptr::null_mut(),
+        max_custom_filter: 0,
+        filter_index: 1,
+        file: buf.as_mut_ptr(),
+        max_file: buf.len() as u32,
+        file_title: ptr::null_mut(),
+        max_file_title: 0,
+        initial_dir: init.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+        title: title.as_ptr(),
+        flags: OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        file_offset: 0,
+        file_ext: 0,
+        def_ext: ptr::null(),
+        cust_data: 0,
+        hook: ptr::null_mut(),
+        template_name: ptr::null(),
+        pv_reserved: ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let end = buf[start..].iter().position(|&c| c == 0).map_or(buf.len(), |i| start + i);
+        if end == start {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..end]));
+        start = end + 1;
+    }
+    match parts.len() {
+        0 => Vec::new(),
+        1 => parts,
+        _ => {
+            let dir = std::path::Path::new(&parts[0]);
+            parts[1..].iter().map(|name| dir.join(name).to_string_lossy().into_owned()).collect()
+        }
+    }
+}
+
+pub fn read_dropped_files(hdrop: *mut c_void) -> Vec<String> {
+    let mut files = Vec::new();
+    unsafe {
+        let count = DragQueryFileW(hdrop, u32::MAX, ptr::null_mut(), 0);
+        for i in 0..count {
+            let len = DragQueryFileW(hdrop, i, ptr::null_mut(), 0);
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let got = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+            if got > 0 {
+                files.push(String::from_utf16_lossy(&buf[..got as usize]));
+            }
+        }
+        DragFinish(hdrop);
+    }
+    files
 }

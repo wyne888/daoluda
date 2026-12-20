@@ -5,11 +5,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::douyin::{HOME, MOBILE_UA, UA};
 use crate::http::{self, ResponseMeta};
+use crate::site::{MOBILE_UA, UA};
 
 fn ua_for(url: &str) -> &'static str {
     if url.contains("snssdk.com") { MOBILE_UA } else { UA }
+}
+
+fn build_headers<'a>(referer: Option<&'a str>, range: Option<&'a str>) -> Vec<(&'static str, &'a str)> {
+    let mut headers = Vec::with_capacity(3);
+    if let Some(r) = referer {
+        headers.push(("Referer", r));
+    }
+    headers.push(("Accept-Encoding", "identity"));
+    if let Some(rng) = range {
+        headers.push(("Range", rng));
+    }
+    headers
 }
 
 fn check_media_response(meta: &ResponseMeta) -> Result<(), String> {
@@ -23,37 +35,33 @@ fn check_media_response(meta: &ResponseMeta) -> Result<(), String> {
     Ok(())
 }
 
-pub fn detect_audio_extension(url: &str) -> Result<&'static str, String> {
-    let resp = http::request(
-        "GET",
-        url,
-        ua_for(url),
-        &[("Referer", HOME), ("Accept-Encoding", "identity"), ("Range", "bytes=0-15")],
-        None,
-        15_000,
-    )?;
+pub fn detect_audio_extension(url: &str, referer: Option<&str>) -> Result<&'static str, String> {
+    let headers = build_headers(referer, Some("bytes=0-15"));
+    let resp = http::request("GET", url, ua_for(url), &headers, None, 15_000)?;
     check_media_response(&resp.meta)?;
     if resp.body.len() >= 8 && &resp.body[4..8] == b"ftyp" {
         return Ok(".m4a");
     }
-    if resp.body.starts_with(b"ID3") || resp.meta.content_type.to_ascii_lowercase().starts_with("audio/mpeg") {
+    if resp.body.starts_with(b"ID3")
+        || resp.meta.content_type.to_ascii_lowercase().starts_with("audio/mpeg")
+    {
         return Ok(".mp3");
     }
     Err("无法识别背景音乐格式，请重新复制作品链接后重试。".to_owned())
 }
 
-fn probe_total_size(url: &str) -> Result<u64, String> {
-    let resp = http::request(
-        "GET",
-        url,
-        ua_for(url),
-        &[("Referer", HOME), ("Accept-Encoding", "identity"), ("Range", "bytes=0-0")],
-        None,
-        25_000,
-    )?;
+fn probe_total_size(url: &str, referer: Option<&str>) -> Result<u64, String> {
+    let headers = build_headers(referer, Some("bytes=0-0"));
+    let resp = http::request("GET", url, ua_for(url), &headers, None, 25_000)?;
     check_media_response(&resp.meta)?;
     if resp.meta.status == 206 {
-        if let Some(total) = resp.meta.content_range.rsplit('/').next().and_then(|s| s.trim().parse::<u64>().ok()) {
+        if let Some(total) = resp
+            .meta
+            .content_range
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
             return Ok(total);
         }
     }
@@ -62,6 +70,7 @@ fn probe_total_size(url: &str) -> Result<u64, String> {
 
 pub fn download_file<F>(
     url: &str,
+    referer: Option<&str>,
     path: &Path,
     workers: usize,
     cancelled: &AtomicBool,
@@ -70,16 +79,17 @@ pub fn download_file<F>(
 where
     F: Fn(u64, u64) + Sync,
 {
-    let total = probe_total_size(url)?;
+    let total = probe_total_size(url, referer)?;
     if total > 0 && fs::metadata(path).map(|m| m.len()).unwrap_or(0) == total {
         return Ok((total, true));
     }
 
     let tmp = Path::new(&format!("{}.part", path.display())).to_path_buf();
     let res = if total == 0 {
-        download_single(url, path, &tmp, cancelled, &on_bytes)
+        download_single(url, referer, path, &tmp, cancelled, &on_bytes)
     } else {
-        download_ranged(url, &tmp, total, workers.max(1), cancelled, &on_bytes).map(|n| (n, false))
+        download_ranged(url, referer, &tmp, total, workers.max(1), cancelled, &on_bytes)
+            .map(|n| (n, false))
     };
 
     match res {
@@ -112,6 +122,7 @@ where
 
 fn download_single<F: Fn(u64, u64)>(
     url: &str,
+    referer: Option<&str>,
     final_path: &Path,
     tmp: &Path,
     cancelled: &AtomicBool,
@@ -120,12 +131,13 @@ fn download_single<F: Fn(u64, u64)>(
     let mut file: Option<File> = None;
     let mut done = 0u64;
     let mut already_size = 0u64;
+    let headers = build_headers(referer, None);
 
     let meta = http::request_stream(
         "GET",
         url,
         ua_for(url),
-        &[("Referer", HOME), ("Accept-Encoding", "identity")],
+        &headers,
         None,
         60_000,
         |meta, chunk| {
@@ -161,6 +173,7 @@ fn download_single<F: Fn(u64, u64)>(
 
 fn download_ranged<F: Fn(u64, u64) + Sync>(
     url: &str,
+    referer: Option<&str>,
     tmp: &Path,
     total: u64,
     workers: usize,
@@ -181,7 +194,9 @@ fn download_ranged<F: Fn(u64, u64) + Sync>(
             let lo = i as u64 * step;
             let hi = (total - 1).min((i as u64 + 1) * step - 1);
             let done_ref = &part_done;
-            handles.push(s.spawn(move || fetch_slice(url, tmp, lo, hi, total, i, done_ref, cancelled, on_bytes)));
+            handles.push(s.spawn(move || {
+                fetch_slice(url, referer, tmp, lo, hi, total, i, done_ref, cancelled, on_bytes)
+            }));
         }
         let mut sum = 0u64;
         for h in handles {
@@ -193,6 +208,7 @@ fn download_ranged<F: Fn(u64, u64) + Sync>(
 
 fn fetch_slice<F: Fn(u64, u64)>(
     url: &str,
+    referer: Option<&str>,
     tmp: &Path,
     lo: u64,
     hi: u64,
@@ -204,6 +220,7 @@ fn fetch_slice<F: Fn(u64, u64)>(
 ) -> Result<u64, String> {
     let want = hi - lo + 1;
     let range_hdr = format!("bytes={lo}-{hi}");
+    let headers = build_headers(referer, Some(&range_hdr));
     let mut last_err = String::new();
 
     for _ in 0..3 {
@@ -216,7 +233,7 @@ fn fetch_slice<F: Fn(u64, u64)>(
             "GET",
             url,
             ua_for(url),
-            &[("Referer", HOME), ("Accept-Encoding", "identity"), ("Range", &range_hdr)],
+            &headers,
             None,
             60_000,
             |meta, chunk| {

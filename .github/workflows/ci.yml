@@ -25,5 +25,5 @@ jobs:
       - name: Check binary size
         shell: pwsh
         run: |
-          $exe = Get-Item target/release/dydown.exe
+          $exe = Get-Item target/release/daoluda.exe
           Write-Host "Release binary: $($exe.Name) ($($exe.Length) bytes)"

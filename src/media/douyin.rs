@@ -3,42 +3,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::http;
 use crate::json::{self, JsonVal};
+pub use crate::site::{
+    download_inputs, extract_links, MediaItem, Platform, ResolveOutcome, ResolvedTarget,
+    SiteResolver, WinHttpResolver, MOBILE_UA, UA,
+};
 
-pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-pub const MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
 pub const HOME: &str = "https://www.douyin.com/";
 pub const DETAIL_API: &str = "https://www.douyin.com/aweme/v1/web/aweme/detail/";
 pub const MIX_API: &str = "https://www.douyin.com/aweme/v1/web/mix/aweme/";
 
 pub trait DouyinSigner {
-    fn get_json(&mut self, base_url: &str, params: &[(&str, String)], cancelled: &AtomicBool) -> Result<JsonVal, String>;
-}
-
-pub trait RedirectResolver {
-    fn resolve_final_url(&self, url: &str) -> Result<String, String>;
-    fn fetch_share_detail(&self, aweme_id: &str) -> Result<Option<JsonVal>, String> {
-        let _ = aweme_id;
-        Ok(None)
-    }
-}
-
-pub struct WinHttpResolver;
-
-impl RedirectResolver for WinHttpResolver {
-    fn resolve_final_url(&self, url: &str) -> Result<String, String> {
-        let resp = http::request("GET", url, UA, &[], None, 15_000)?;
-        Ok(resp.meta.final_url)
-    }
-
-    fn fetch_share_detail(&self, aweme_id: &str) -> Result<Option<JsonVal>, String> {
-        let url = format!("https://www.iesdouyin.com/share/video/{aweme_id}/");
-        let resp = http::request("GET", &url, MOBILE_UA, &[], None, 15_000)?;
-        if resp.meta.status >= 400 {
-            return Ok(None);
-        }
-        let html = String::from_utf8_lossy(&resp.body);
-        Ok(parse_router_data_detail(&html))
-    }
+    fn get_json(
+        &mut self,
+        base_url: &str,
+        params: &[(&str, String)],
+        cancelled: &AtomicBool,
+    ) -> Result<JsonVal, String>;
 }
 
 pub fn parse_router_data_detail(html: &str) -> Option<JsonVal> {
@@ -65,16 +45,6 @@ pub fn parse_router_data_detail(html: &str) -> Option<JsonVal> {
     None
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MediaItem {
-    pub url: String,
-    pub ext: Option<String>,
-    pub tag: String,
-    pub desc: String,
-    pub live_index: Option<usize>,
-    pub count: usize,
-}
-
 pub fn base_params() -> Vec<(&'static str, String)> {
     vec![
         ("device_platform", "webapp".to_owned()),
@@ -94,38 +64,6 @@ pub fn looks_like_douyin(text: &str) -> bool {
     lower.contains("douyin.com") || lower.contains("iesdouyin.com")
 }
 
-pub fn extract_links(text: &str) -> Vec<String> {
-    let normalized = text
-        .replace("https\\://", "https://")
-        .replace("http\\://", "http://")
-        .replace("HTTPS\\://", "https://")
-        .replace("HTTP\\://", "http://");
-    let mut links = Vec::new();
-    let lower = normalized.to_ascii_lowercase();
-    let mut pos = 0;
-    while pos < lower.len() {
-        let next = match (lower[pos..].find("https://"), lower[pos..].find("http://")) {
-            (Some(a), Some(b)) => pos + a.min(b),
-            (Some(a), None) => pos + a,
-            (None, Some(b)) => pos + b,
-            (None, None) => break,
-        };
-        let end = normalized[next..]
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '<' | '>' | '"' | '\'' | '，' | '。' | '；' | '、' | '！' | '？' | '【' | '】')
-            })
-            .map_or(normalized.len(), |e| next + e);
-        let cleaned = normalized[next..end]
-            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '}' | '\u{200b}' | '）' | '】'));
-        if !cleaned.is_empty() {
-            links.push(cleaned.to_owned());
-        }
-        pos = end.max(next + 7);
-    }
-    links
-}
-
 pub fn is_douyin_url(url: &str) -> bool {
     let Ok(parsed) = http::parse_url(url) else {
         return false;
@@ -137,25 +75,14 @@ pub fn is_douyin_url(url: &str) -> bool {
         || host.ends_with(".iesdouyin.com")
 }
 
-pub fn download_inputs(text: &str) -> Vec<String> {
-    let mut links = Vec::new();
-    for line in text.lines() {
-        links.extend(extract_links(line));
-        let t = line.trim();
-        if (6..=20).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()) {
-            links.push(t.to_owned());
-        }
-    }
-    if !links.is_empty() {
-        return links;
-    }
-    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
-}
-
 fn extract_id_from_url(url: &str) -> Option<String> {
     for pfx in ["/share/video/", "/share/note/", "/share/slides/", "/video/", "/note/"] {
         if let Some(idx) = url.find(pfx) {
-            let digits: String = url[idx + pfx.len()..].bytes().take_while(u8::is_ascii_digit).map(char::from).collect();
+            let digits: String = url[idx + pfx.len()..]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .map(char::from)
+                .collect();
             if (6..=20).contains(&digits.len()) {
                 return Some(digits);
             }
@@ -165,7 +92,11 @@ fn extract_id_from_url(url: &str) -> Option<String> {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 if matches!(k, "modal_id" | "item_id" | "aweme_id" | "gid") {
-                    let digits: String = v.bytes().take_while(u8::is_ascii_digit).map(char::from).collect();
+                    let digits: String = v
+                        .bytes()
+                        .take_while(u8::is_ascii_digit)
+                        .map(char::from)
+                        .collect();
                     if (6..=20).contains(&digits.len()) {
                         return Some(digits);
                     }
@@ -176,7 +107,7 @@ fn extract_id_from_url(url: &str) -> Option<String> {
     None
 }
 
-fn extract_bare_id(text: &str) -> Option<String> {
+pub fn extract_bare_id(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -195,36 +126,29 @@ fn extract_bare_id(text: &str) -> Option<String> {
     None
 }
 
-pub enum ResolveOutcome {
-    Found(String, Option<String>),
-    UserProfile,
-    Unrecognized,
-}
-
-pub fn resolve_id<R: RedirectResolver>(text: &str, resolver: &R) -> Result<ResolveOutcome, String> {
-    let links = extract_links(text);
-    for url in &links {
-        if !is_douyin_url(url) {
-            continue;
-        }
-        if let Some(id) = extract_id_from_url(url) {
-            return Ok(ResolveOutcome::Found(id, Some(url.clone())));
-        }
-        let final_url = resolver.resolve_final_url(url)?;
-        if !is_douyin_url(&final_url) {
-            continue;
-        }
-        if let Some(id) = extract_id_from_url(&final_url) {
-            return Ok(ResolveOutcome::Found(id, Some(final_url)));
-        }
-        if final_url.contains("/user/") || final_url.contains("/share/user/") {
-            return Ok(ResolveOutcome::UserProfile);
-        }
+pub fn resolve_url<R: SiteResolver>(url: &str, resolver: &R) -> Result<ResolveOutcome, String> {
+    if let Some(id) = extract_id_from_url(url) {
+        return Ok(ResolveOutcome::Found(ResolvedTarget {
+            platform: Platform::Douyin,
+            id,
+            canonical_url: Some(url.to_owned()),
+        }));
     }
-    if links.is_empty() {
-        if let Some(id) = extract_bare_id(text) {
-            return Ok(ResolveOutcome::Found(id, None));
-        }
+    let final_url = resolver.resolve_final_url(url)?;
+    if !is_douyin_url(&final_url) {
+        return Ok(ResolveOutcome::Unrecognized);
+    }
+    if let Some(id) = extract_id_from_url(&final_url) {
+        return Ok(ResolveOutcome::Found(ResolvedTarget {
+            platform: Platform::Douyin,
+            id,
+            canonical_url: Some(final_url),
+        }));
+    }
+    if final_url.contains("/user/") || final_url.contains("/share/user/") {
+        return Ok(ResolveOutcome::Unsupported(
+            "这是用户主页，请复制具体作品的分享链接。".to_owned(),
+        ));
     }
     Ok(ResolveOutcome::Unrecognized)
 }
@@ -275,9 +199,17 @@ fn live_video_url(image: &JsonVal) -> Option<String> {
 }
 
 pub fn iter_detail_media(detail: &JsonVal) -> Vec<MediaItem> {
-    let desc = detail.get("desc").and_then(JsonVal::as_str).unwrap_or("").trim().to_owned();
+    let desc = detail
+        .get("desc")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
     let mut media = Vec::new();
-    let originals = detail.get("original_images").and_then(JsonVal::as_arr).unwrap_or(&[]);
+    let originals = detail
+        .get("original_images")
+        .and_then(JsonVal::as_arr)
+        .unwrap_or(&[]);
     let images = detail
         .get("images")
         .and_then(JsonVal::as_arr)
@@ -291,7 +223,9 @@ pub fn iter_detail_media(detail: &JsonVal) -> Vec<MediaItem> {
         let clip = live_video_url(im).or_else(|| orig.and_then(live_video_url));
         let is_live = clip.is_some()
             || im.get("live_photo_type").is_some_and(JsonVal::is_truthy)
-            || orig.and_then(|o| o.get("live_photo_type")).is_some_and(JsonVal::is_truthy);
+            || orig
+                .and_then(|o| o.get("live_photo_type"))
+                .is_some_and(JsonVal::is_truthy);
         if is_live {
             media.push(MediaItem {
                 url: clip.unwrap_or_default(),
@@ -300,6 +234,7 @@ pub fn iter_detail_media(detail: &JsonVal) -> Vec<MediaItem> {
                 desc: if desc.is_empty() { "实况照片".to_owned() } else { desc.clone() },
                 live_index: Some(i),
                 count: 0,
+                referer: Some(HOME),
             });
             continue;
         }
@@ -312,6 +247,7 @@ pub fn iter_detail_media(detail: &JsonVal) -> Vec<MediaItem> {
                     desc: if desc.is_empty() { "图文".to_owned() } else { desc.clone() },
                     live_index: None,
                     count: 0,
+                    referer: Some(HOME),
                 });
             }
         }
@@ -324,7 +260,8 @@ pub fn iter_detail_media(detail: &JsonVal) -> Vec<MediaItem> {
             .and_then(|p| p.get("url_list"))
             .and_then(JsonVal::as_arr);
         let is_music = !media.is_empty()
-            && music_urls.is_some_and(|urls| urls.iter().any(|u| u.as_str() == Some(vid_url.as_str())));
+            && music_urls
+                .is_some_and(|urls| urls.iter().any(|u| u.as_str() == Some(vid_url.as_str())));
         media.push(MediaItem {
             url: vid_url,
             ext: if is_music { None } else { Some(vid_ext.to_owned()) },
@@ -332,6 +269,7 @@ pub fn iter_detail_media(detail: &JsonVal) -> Vec<MediaItem> {
             desc: if desc.is_empty() { "视频".to_owned() } else { desc },
             live_index: None,
             count: 0,
+            referer: Some(HOME),
         });
     }
 
@@ -381,26 +319,14 @@ pub fn collect_mix_ids<S: DouyinSigner, F: FnMut(&str, u64)>(
         if !j.get("has_more").is_some_and(JsonVal::is_truthy) || list.is_empty() {
             break;
         }
-        cursor = j.get("cursor").and_then(JsonVal::as_u64).unwrap_or(cursor + list.len() as u64);
+        cursor = j
+            .get("cursor")
+            .and_then(JsonVal::as_u64)
+            .unwrap_or(cursor + list.len() as u64);
     }
     Ok(ids)
 }
 
 pub fn safe_name(text: &str, aweme_id: &str, tag: &str, ext: &str, index: usize) -> String {
-    let cleaned: String = text
-        .chars()
-        .filter(|&c| {
-            !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                && !((c as u32) <= 0x1F || (0x2000..=0x206F).contains(&(c as u32)) || matches!(c, '\u{2028}' | '\u{2029}'))
-        })
-        .map(|c| if c == '\n' { ' ' } else { c })
-        .collect();
-    let trimmed = cleaned.trim();
-    let capped: String = trimmed.chars().take(60).collect();
-    let stem = capped.trim_end_matches(['.', ' ']);
-    let stem = if stem.is_empty() { "douyin" } else { stem };
-    let suffix = if index > 0 { format!("-{index}") } else { String::new() };
-    let id_tail = if aweme_id.len() > 8 { &aweme_id[aweme_id.len() - 8..] } else { aweme_id };
-    let tag_part = if tag == "video" { "" } else { tag };
-    format!("{stem}{suffix}_{id_tail}{tag_part}{ext}")
+    crate::site::safe_name_for(text, aweme_id, tag, ext, index, Platform::Douyin.default_stem())
 }

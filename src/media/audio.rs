@@ -69,7 +69,7 @@ fn extract_via_ffmpeg(media_path: &Path, base_dir: &Path) -> Result<ExtractedAud
         "视频不含可直接提取的 AAC 音轨，且未找到 ffmpeg.exe 用于转码。".to_owned()
     })?;
     let tmp = std::env::temp_dir().join(format!(
-        "dydown_asr_{}.mp3",
+        "daoluda_asr_{}.mp3",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())

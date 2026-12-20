@@ -1,4 +1,4 @@
-use dydown::board::{Status, TaskBoard};
+use daoluda::board::{Status, TaskBoard};
 
 use super::canvas::{argb, Canvas, RectF};
 use super::win32::{GetClientRect, Hdc, Hwnd, Rect};
@@ -36,6 +36,7 @@ pub enum HitId {
     ChkSub,
     ChkMix,
     ChkBrowser,
+    BtnLocalSub,
     BtnClear,
     BtnPaste,
     BtnDir,
@@ -79,6 +80,8 @@ impl UiLayout {
         let r_brw = RectF::new(r_mix.x + r_mix.w + gap, chk_y, w_brw, chk_h);
 
         let card = RectF::new(m, sc(50.0), (fw - m * 2.0).max(sc(280.0)), sc(184.0));
+        let w_local = sc(108.0);
+        let r_local = RectF::new((card.x + card.w - w_local).max(r_brw.x + r_brw.w + gap), chk_y, w_local, chk_h);
         let pad = sc(16.0);
         let inner_x = card.x + pad;
         let inner_r = card.x + card.w - pad;
@@ -115,6 +118,7 @@ impl UiLayout {
             HitRegion { id: HitId::ChkSub, rect: r_sub, disabled: busy },
             HitRegion { id: HitId::ChkMix, rect: r_mix, disabled: busy },
             HitRegion { id: HitId::ChkBrowser, rect: r_brw, disabled: busy },
+            HitRegion { id: HitId::BtnLocalSub, rect: r_local, disabled: busy },
             HitRegion { id: HitId::BtnClear, rect: r_clear, disabled: busy || !has_input },
             HitRegion { id: HitId::BtnPaste, rect: r_paste, disabled: busy },
             HitRegion { id: HitId::BtnDir, rect: r_dir, disabled: busy },
@@ -172,11 +176,12 @@ impl PaintState<'_> {
         self.draw_toggle_chip(&cv, &layout, HitId::ChkSub, "提取字幕 (必剪)", self.extract_subtitle);
         self.draw_toggle_chip(&cv, &layout, HitId::ChkMix, "整个合集", self.whole_mix);
         self.draw_toggle_chip(&cv, &layout, HitId::ChkBrowser, "显示浏览器", self.show_browser);
+        self.draw_btn(&cv, &layout, HitId::BtnLocalSub, "提取本地字幕", BtnKind::Secondary);
 
         let card = layout.card_rect;
         cv.fill_round(card, self.sc(12.0), SURFACE);
         cv.stroke_round(card, self.sc(12.0), BORDER, 1.0);
-        cv.draw_text("作品链接", RectF::new(layout.edit_well.x, card.y + self.sc(13.0), self.sc(140.0), self.sc(28.0)), self.sc(13.5), true, INK, 0);
+        cv.draw_text("链接或本地文件", RectF::new(layout.edit_well.x, card.y + self.sc(13.0), self.sc(160.0), self.sc(28.0)), self.sc(13.5), true, INK, 0);
 
         self.draw_btn(&cv, &layout, HitId::BtnClear, "清空", BtnKind::Secondary);
         self.draw_btn(&cv, &layout, HitId::BtnPaste, "粘贴链接", BtnKind::Tinted);
@@ -312,7 +317,7 @@ impl PaintState<'_> {
         if !has_rows {
             let cy = panel.y + panel.h * 0.5;
             cv.draw_text("暂无下载任务", RectF::new(panel.x, cy - self.sc(22.0), panel.w, self.sc(24.0)), self.sc(13.5), true, INK, 1);
-            cv.draw_text("粘贴抖音链接或分享文案，点击「开始下载」", RectF::new(panel.x, cy + self.sc(4.0), panel.w, self.sc(22.0)), self.sc(12.2), false, MUTED, 1);
+            cv.draw_text("粘贴抖音 / X 链接或拖入本地视频，点击「开始下载」", RectF::new(panel.x, cy + self.sc(4.0), panel.w, self.sc(22.0)), self.sc(12.2), false, MUTED, 1);
             return;
         }
         let Some(board) = self.board else { return };

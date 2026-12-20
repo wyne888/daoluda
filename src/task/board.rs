@@ -233,7 +233,7 @@ impl Row {
     }
 
     pub fn finish(&mut self) {
-        if self.files_fail > 0 || (self.files_done == 0 && self.files_skip == 0) {
+        if self.files_fail > 0 || (self.files_done == 0 && self.files_skip == 0 && self.subtitles_done == 0) {
             self.status = Status::Failed;
             let base = if self.error.is_empty() {
                 "没有获取到文件，请检查作品是否可见。".to_owned()
@@ -316,7 +316,7 @@ impl TaskBoard {
                 if let Some(i) = self.select(index) {
                     self.rows[i].status = Status::Skipped;
                     self.rows[i].detail = if note.is_empty() {
-                        "未识别到作品，请复制抖音分享链接。".to_owned()
+                        "未识别到支持的链接或本地音视频文件。".to_owned()
                     } else {
                         note
                     };

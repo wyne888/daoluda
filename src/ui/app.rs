@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use dydown::board::{BoardEvent, ConfigStore, Status, TaskBoard};
-use dydown::cdp::CdpSigner;
-use dydown::douyin::{download_inputs, WinHttpResolver};
-use dydown::pipeline::{run_batch, BatchOptions};
+use daoluda::board::{BoardEvent, ConfigStore, Status, TaskBoard};
+use daoluda::cdp::CdpSigner;
+use daoluda::site::{download_inputs, WinHttpResolver};
+use daoluda::pipeline::{run_batch, BatchOptions};
 
 use super::paint::{HitId, UiLayout, COLLAPSED_CLIENT_H, EXPANDED_CLIENT_H};
 use super::win32::*;
@@ -119,17 +119,24 @@ impl AppState {
     pub fn toggle_download(&mut self) {
         if self.busy {
             self.cancel.store(true, Ordering::Relaxed);
-            self.notice = "正在停止下载，请稍候…".to_owned();
+            self.notice = "正在停止任务，请稍候…".to_owned();
             self.notice_is_err = false;
             self.redraw();
             return;
         }
         let inputs = download_inputs(&self.get_input_text());
         if inputs.is_empty() {
-            self.notice = "请先粘贴抖音作品链接。".to_owned();
+            self.notice = "请先粘贴抖音 / X 链接，或点右上角「提取本地字幕」。".to_owned();
             self.notice_is_err = true;
             unsafe { SetFocus(self.edit_input); }
             self.redraw();
+            return;
+        }
+        self.start_batch(inputs);
+    }
+
+    pub fn start_batch(&mut self, inputs: Vec<String>) {
+        if self.busy || inputs.is_empty() {
             return;
         }
         let _ = self.store.save();
@@ -262,6 +269,12 @@ impl AppState {
                 let _ = self.store.save();
                 self.redraw();
             }
+            HitId::BtnLocalSub => {
+                let files = pick_media_files(self.hwnd, &self.store.data.save_dir);
+                if !files.is_empty() {
+                    self.start_batch(files);
+                }
+            }
             HitId::BtnClear => {
                 self.set_input_text("");
                 unsafe { SetFocus(self.edit_input); }
@@ -302,6 +315,20 @@ impl AppState {
                 self.redraw();
             }
         }
+    }
+
+    pub fn on_drop_files(&mut self, files: Vec<String>) {
+        if self.busy || files.is_empty() {
+            return;
+        }
+        let joined = files.join("\r\n");
+        let cur = self.get_input_text();
+        let next = if cur.trim().is_empty() { joined } else { format!("{cur}\r\n{joined}") };
+        self.set_input_text(&next);
+        self.notice = format!("已添加 {} 个本地文件，点击「开始下载」即可提取字幕。", files.len());
+        self.notice_is_err = false;
+        unsafe { SetFocus(self.edit_input); }
+        self.redraw();
     }
 
     pub fn redraw(&self) {

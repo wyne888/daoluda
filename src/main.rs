@@ -10,8 +10,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dydown::board::ConfigStore;
-use dydown::douyin::looks_like_douyin;
+use daoluda::board::ConfigStore;
+use daoluda::site::looks_like_supported_input;
 
 use ui::app::AppState;
 use ui::canvas::GdiplusGuard;
@@ -64,7 +64,7 @@ unsafe extern "system" fn edit_subclass(hwnd: Hwnd, msg: u32, wp: usize, lp: isi
                 let old_f = SelectObject(hdc, (*st_ptr).font_ui);
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, rgb(148, 163, 184));
-                let ph = wide("粘贴抖音链接或分享文案，支持多条链接");
+                let ph = wide("粘贴抖音 / X 链接，或拖入本地视频提取字幕");
                 DrawTextW(hdc, ph.as_ptr(), (ph.len() - 1) as i32, &mut rc, 0x0000);
                 SelectObject(hdc, old_f);
                 ReleaseDC(hwnd, hdc);
@@ -174,6 +174,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -
             }
             0
         }
+        WM_DROPFILES => {
+            let files = read_dropped_files(wp as *mut c_void);
+            st.on_drop_files(files);
+            0
+        }
         WM_TIMER => { st.update_live_summary(); st.redraw(); 0 }
         WM_APP_EVENT => { st.drain_events(); 0 }
         WM_COMMAND => {
@@ -205,8 +210,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -
 
 fn main() {
     let Ok(_instance_lock) = TcpListener::bind(("127.0.0.1", INSTANCE_PORT)) else {
-        let msg = wide("下载器已经在运行了，请查看任务栏窗口。");
-        let title = wide("抖音下载器");
+        let msg = wide("导录达已经在运行了，请查看任务栏窗口。");
+        let title = wide("导录达");
         unsafe { MessageBoxW(ptr::null_mut(), msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION); }
         return;
     };
@@ -216,7 +221,7 @@ fn main() {
         SetProcessDpiAwarenessContext(-4);
         CoInitializeEx(ptr::null_mut(), 2);
         let inst = GetModuleHandleW(ptr::null());
-        let cls = wide("DydownMainWnd");
+        let cls = wide("DaoludaMainWnd");
         let icon = LoadIconW(inst, 1 as *const u16);
         let wc = WndClassW {
             style: 3, proc: wnd_proc, cls_extra: 0, wnd_extra: 0, inst,
@@ -233,11 +238,12 @@ fn main() {
         store.load();
         store.data.panel_expanded = false;
 
-        let title = wide("抖音下载器");
+        let title = wide("导录达");
         let hwnd = CreateWindowExW(
             0, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             180, 120, MIN_WIN_W, 350, ptr::null_mut(), ptr::null_mut(), inst, ptr::null_mut(),
         );
+        DragAcceptFiles(hwnd, 1);
         style_caption(hwnd);
 
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
@@ -269,7 +275,7 @@ fn main() {
         });
 
         let clip = read_clipboard(hwnd);
-        if looks_like_douyin(&clip) {
+        if looks_like_supported_input(&clip) {
             state.set_input_text(clip.trim());
             SendMessageW(edit_input, EM_SETSEL, 0, -1);
         }
