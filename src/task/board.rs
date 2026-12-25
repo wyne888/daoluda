@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::json::{self, JsonVal};
+use crate::wechat::WechatFormat;
 
 pub const DEFAULT_SAVE_DIR: &str = r"D:\下载";
 
@@ -36,9 +37,11 @@ impl Status {
 pub struct AppConfig {
     pub save_dir: String,
     pub extract_subtitle: bool,
+    pub bgm_only: bool,
     pub whole_mix: bool,
     pub show_browser: bool,
     pub panel_expanded: bool,
+    pub wechat_format: WechatFormat,
 }
 
 impl Default for AppConfig {
@@ -46,9 +49,11 @@ impl Default for AppConfig {
         Self {
             save_dir: DEFAULT_SAVE_DIR.to_owned(),
             extract_subtitle: false,
+            bgm_only: false,
             whole_mix: false,
             show_browser: false,
             panel_expanded: false,
+            wechat_format: WechatFormat::Html,
         }
     }
 }
@@ -76,6 +81,9 @@ impl ConfigStore {
         if let Some(v) = val.get("extract_subtitle").and_then(JsonVal::as_bool) {
             self.data.extract_subtitle = v;
         }
+        if let Some(v) = val.get("bgm_only").and_then(JsonVal::as_bool) {
+            self.data.bgm_only = v;
+        }
         if let Some(v) = val.get("whole_mix").and_then(JsonVal::as_bool) {
             self.data.whole_mix = v;
         }
@@ -85,17 +93,26 @@ impl ConfigStore {
         if let Some(v) = val.get("panel_expanded").and_then(JsonVal::as_bool) {
             self.data.panel_expanded = v;
         }
+        if let Some(fmt) = val
+            .get("wechat_format")
+            .and_then(JsonVal::as_str)
+            .and_then(WechatFormat::from_config_str)
+        {
+            self.data.wechat_format = fmt;
+        }
         &self.data
     }
 
     pub fn save(&self) -> Result<(), String> {
         let content = format!(
-            "{{\n  \"save_dir\": {},\n  \"extract_subtitle\": {},\n  \"whole_mix\": {},\n  \"show_browser\": {},\n  \"panel_expanded\": {}\n}}\n",
+            "{{\n  \"save_dir\": {},\n  \"extract_subtitle\": {},\n  \"bgm_only\": {},\n  \"whole_mix\": {},\n  \"show_browser\": {},\n  \"panel_expanded\": {},\n  \"wechat_format\": {}\n}}\n",
             json::quote(&self.data.save_dir),
             self.data.extract_subtitle,
+            self.data.bgm_only,
             self.data.whole_mix,
             self.data.show_browser,
-            self.data.panel_expanded
+            self.data.panel_expanded,
+            json::quote(self.data.wechat_format.as_str())
         );
         let tmp = PathBuf::from(format!("{}.tmp", self.path.display()));
         fs::write(&tmp, content.as_bytes()).map_err(|e| e.to_string())?;
@@ -150,6 +167,7 @@ pub enum BoardEvent {
     MixInfo { label: String, count: u64 },
     FileStart { name: String, index: usize, count: usize, title: String, live_index: Option<usize> },
     Progress { done: u64, total: u64 },
+    ArticleStatus { detail: String },
     ItemDone { name: String, size: u64, live_index: Option<usize> },
     ItemSkip { name: String, size: u64 },
     SubtitleStatus { detail: String },
@@ -159,6 +177,13 @@ pub enum BoardEvent {
     BatchDone,
     EngineFail { reason: String },
     WorkerExit,
+}
+
+fn is_audio_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".mp3", ".m4a", ".aac", ".ogg", ".flac", ".wav"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +205,7 @@ pub struct Row {
     pub file_count: usize,
     pub live_index: Option<usize>,
     pub live_done: usize,
+    pub audio_done: usize,
 }
 
 impl Row {
@@ -202,6 +228,7 @@ impl Row {
             file_count: 1,
             live_index: None,
             live_done: 0,
+            audio_done: 0,
         }
     }
 
@@ -222,6 +249,8 @@ impl Row {
         }
         if let Some(li) = self.live_index {
             detail = format!("实况视频 {li:02} · {detail}");
+        } else if is_audio_file_name(&self.name) {
+            detail = format!("背景音乐 · {detail}");
         }
         self.detail = detail;
         self.pct = if fraction.is_some() || self.file_count > 1 {
@@ -252,13 +281,22 @@ impl Row {
             self.status = Status::Done;
             let mut parts = Vec::new();
             if self.files_done > 0 {
-                let mut saved = format!("{} 个文件", self.files_done);
+                let mut saved_parts = Vec::new();
                 if self.live_done > 0 {
-                    saved = format!("{} 段实况视频", self.live_done);
-                    if self.files_done > self.live_done {
-                        saved.push_str(&format!("、{} 个其他文件", self.files_done - self.live_done));
-                    }
+                    saved_parts.push(format!("{} 段实况视频", self.live_done));
                 }
+                let other = self.files_done.saturating_sub(self.live_done + self.audio_done);
+                if other > 0 && (self.live_done > 0 || self.audio_done > 0) {
+                    saved_parts.push(format!("{other} 个其他文件"));
+                }
+                if self.audio_done > 0 {
+                    saved_parts.push(format!("{} 首背景音乐", self.audio_done));
+                }
+                let saved = if saved_parts.is_empty() {
+                    format!("{} 个文件", self.files_done)
+                } else {
+                    saved_parts.join("、")
+                };
                 parts.push(format!("已保存 {saved} · {}", file_size(self.size)));
             } else if self.files_skip > 0 {
                 parts.push(format!("视频已存在 ({})", file_size(self.skipped_size)));
@@ -356,6 +394,11 @@ impl TaskBoard {
                         row.status = Status::Downloading;
                         row.set_progress("正在获取文件".to_owned(), None);
                     }
+                    BoardEvent::ArticleStatus { detail } => {
+                        row.status = Status::Resolving;
+                        row.detail = detail;
+                        row.pct = None;
+                    }
                     BoardEvent::Progress { done, total } => {
                         row.status = Status::Downloading;
                         let detail = if total > 0 {
@@ -369,6 +412,8 @@ impl TaskBoard {
                         row.files_done += 1;
                         if live_index.is_some() {
                             row.live_done += 1;
+                        } else if is_audio_file_name(&name) {
+                            row.audio_done += 1;
                         }
                         row.size += size;
                         row.name = name;

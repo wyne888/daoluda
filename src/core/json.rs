@@ -76,7 +76,15 @@ impl JsonVal {
 }
 
 pub fn parse(input: &str) -> Result<JsonVal, String> {
-    let mut p = Parser { s: input.as_bytes(), i: 0 };
+    parse_inner(input, false)
+}
+
+pub(crate) fn parse_with_undefined(input: &str) -> Result<JsonVal, String> {
+    parse_inner(input, true)
+}
+
+fn parse_inner(input: &str, allow_undefined: bool) -> Result<JsonVal, String> {
+    let mut p = Parser { s: input.as_bytes(), i: 0, allow_undefined };
     let val = p.value()?;
     p.skip_ws();
     if p.i != p.s.len() {
@@ -110,6 +118,7 @@ pub fn push_quoted(out: &mut String, s: &str) {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    allow_undefined: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -136,6 +145,10 @@ impl<'a> Parser<'a> {
             }
             b'n' if self.s[self.i..].starts_with(b"null") => {
                 self.i += 4;
+                Ok(JsonVal::Null)
+            }
+            b'u' if self.allow_undefined && self.s[self.i..].starts_with(b"undefined") => {
+                self.i += 9;
                 Ok(JsonVal::Null)
             }
             b'-' | b'0'..=b'9' => self.number(),

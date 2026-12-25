@@ -4,6 +4,8 @@ use crate::douyin;
 use crate::http;
 use crate::json::JsonVal;
 use crate::twitter;
+use crate::wechat;
+use crate::xiaohongshu;
 
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub const MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
@@ -12,6 +14,8 @@ pub const MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS
 pub enum Platform {
     Douyin,
     Twitter,
+    Xiaohongshu,
+    Wechat,
     LocalMedia,
 }
 
@@ -20,6 +24,8 @@ impl Platform {
         match self {
             Self::Douyin => "douyin",
             Self::Twitter => "twitter",
+            Self::Xiaohongshu => "xiaohongshu",
+            Self::Wechat => "公众号文章",
             Self::LocalMedia => "local",
         }
     }
@@ -62,13 +68,18 @@ pub trait SiteResolver {
         let _ = tweet_id;
         Err("未提供 X 推文解析器".to_owned())
     }
+
+    fn fetch_xiaohongshu_media(&self, _target: &ResolvedTarget) -> Result<Vec<MediaItem>, String> {
+        Err("未提供小红书笔记解析器".to_owned())
+    }
 }
 
 pub struct WinHttpResolver;
 
 impl SiteResolver for WinHttpResolver {
     fn resolve_final_url(&self, url: &str) -> Result<String, String> {
-        let resp = http::request("GET", url, UA, &[], None, 15_000)?;
+        let ua = if xiaohongshu::is_short_link(url) { MOBILE_UA } else { UA };
+        let resp = http::request("GET", url, ua, &[], None, 15_000)?;
         Ok(resp.meta.final_url)
     }
 
@@ -84,6 +95,10 @@ impl SiteResolver for WinHttpResolver {
 
     fn fetch_twitter_detail(&self, tweet_id: &str) -> Result<JsonVal, String> {
         twitter::fetch_tweet_detail(tweet_id)
+    }
+
+    fn fetch_xiaohongshu_media(&self, target: &ResolvedTarget) -> Result<Vec<MediaItem>, String> {
+        xiaohongshu::fetch_media(target)
     }
 }
 
@@ -127,9 +142,14 @@ fn is_existing_local_media(text: &str) -> bool {
     !cleaned.is_empty() && Path::new(cleaned).is_file() && is_supported_media_ext(Path::new(cleaned))
 }
 
+pub fn has_wechat_input(text: &str) -> bool {
+    extract_links(text).iter().any(|url| wechat::is_article_host(url))
+}
+
 pub fn looks_like_supported_input(text: &str) -> bool {
     douyin::looks_like_douyin(text)
         || twitter::looks_like_twitter(text)
+        || extract_links(text).iter().any(|url| xiaohongshu::is_xiaohongshu_url(url) || wechat::is_article_host(url))
         || text.lines().any(is_existing_local_media)
 }
 
@@ -155,10 +175,13 @@ pub fn extract_links(text: &str) -> Vec<String> {
                     || matches!(c, '<' | '>' | '"' | '\'' | '，' | '。' | '；' | '、' | '！' | '？' | '【' | '】')
             })
             .map_or(normalized.len(), |e| next + e);
-        let cleaned = normalized[next..end]
+        let candidate = &normalized[next..end];
+        let cleaned = candidate.split_once("](")
+            .filter(|(label, href)| href.trim_end_matches(')') == *label)
+            .map_or(candidate, |(label, _)| label)
             .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '}' | '\u{200b}' | '）' | '】'));
         if !cleaned.is_empty() {
-            links.push(cleaned.to_owned());
+            links.push(cleaned.replace("\\.", "."));
         }
         pos = end.max(next + 7);
     }
@@ -193,6 +216,12 @@ pub fn download_inputs(text: &str) -> Vec<String> {
 pub fn resolve_target<R: SiteResolver>(text: &str, resolver: &R) -> Result<ResolveOutcome, String> {
     let links = extract_links(text);
     for url in &links {
+        if wechat::is_article_host(url) {
+            return Ok(wechat::resolve_url(url));
+        }
+        if xiaohongshu::is_xiaohongshu_url(url) {
+            return xiaohongshu::resolve_url(url, resolver);
+        }
         if douyin::is_douyin_url(url) {
             let outcome = douyin::resolve_url(url, resolver)?;
             if !matches!(outcome, ResolveOutcome::Unrecognized) {

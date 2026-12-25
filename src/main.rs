@@ -20,7 +20,7 @@ use ui::win32::*;
 
 const ID_EDIT_INPUT: usize = 101;
 const ID_CMD_START: usize = 106;
-const MIN_WIN_W: i32 = 580;
+const MIN_WIN_W: i32 = 600;
 const INSTANCE_PORT: u16 = 47615;
 const WM_SETFOCUS_EDIT: u32 = 0x0007;
 const WM_KILLFOCUS_EDIT: u32 = 0x0008;
@@ -64,7 +64,7 @@ unsafe extern "system" fn edit_subclass(hwnd: Hwnd, msg: u32, wp: usize, lp: isi
                 let old_f = SelectObject(hdc, (*st_ptr).font_ui);
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, rgb(148, 163, 184));
-                let ph = wide("粘贴抖音 / X 链接，或拖入本地视频提取字幕");
+                let ph = wide("粘贴公众号文章、抖音、小红书或 X 链接，也可拖入音视频");
                 DrawTextW(hdc, ph.as_ptr(), (ph.len() - 1) as i32, &mut rc, 0x0000);
                 SelectObject(hdc, old_f);
                 ReleaseDC(hwnd, hdc);
@@ -154,7 +154,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -
             PaintState {
                 hwnd, dpi: st.dpi, save_dir: &st.store.data.save_dir,
                 extract_subtitle: st.store.data.extract_subtitle,
+                bgm_only: st.store.data.bgm_only,
                 whole_mix: st.store.data.whole_mix, show_browser: st.store.data.show_browser,
+                wechat_format: st.store.data.wechat_format,
+                show_wechat_format: st.has_wechat_input(),
                 panel_expanded: st.store.data.panel_expanded, busy: st.busy,
                 cancelling: st.cancel.load(Ordering::Relaxed), has_input: st.has_input(),
                 edit_focused: st.edit_focused, hovered: st.hovered, pressed: st.pressed,

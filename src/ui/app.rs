@@ -8,8 +8,9 @@ use std::time::Instant;
 
 use daoluda::board::{BoardEvent, ConfigStore, Status, TaskBoard};
 use daoluda::cdp::CdpSigner;
-use daoluda::site::{download_inputs, WinHttpResolver};
+use daoluda::site::{download_inputs, has_wechat_input, WinHttpResolver};
 use daoluda::pipeline::{run_batch, BatchOptions};
+use daoluda::wechat::WechatFormat;
 
 use super::paint::{HitId, UiLayout, COLLAPSED_CLIENT_H, EXPANDED_CLIENT_H};
 use super::win32::*;
@@ -67,6 +68,10 @@ impl AppState {
         unsafe { GetWindowTextLengthW(self.edit_input) > 0 }
     }
 
+    pub fn has_wechat_input(&self) -> bool {
+        has_wechat_input(&self.get_input_text())
+    }
+
     pub fn set_input_text(&self, text: &str) {
         let w = wide(text);
         unsafe { SetWindowTextW(self.edit_input, w.as_ptr()); }
@@ -82,6 +87,7 @@ impl AppState {
             self.store.data.panel_expanded,
             self.busy,
             self.has_input(),
+            self.has_wechat_input(),
         )
     }
 
@@ -126,7 +132,7 @@ impl AppState {
         }
         let inputs = download_inputs(&self.get_input_text());
         if inputs.is_empty() {
-            self.notice = "请先粘贴抖音 / X 链接，或点右上角「提取本地字幕」。".to_owned();
+            self.notice = "请先粘贴公众号文章、抖音、小红书或 X 链接，或选择本地音视频。".to_owned();
             self.notice_is_err = true;
             unsafe { SetFocus(self.edit_input); }
             self.redraw();
@@ -155,6 +161,8 @@ impl AppState {
             whole_mix: self.store.data.whole_mix,
             show_browser: self.store.data.show_browser,
             extract_subtitle: self.store.data.extract_subtitle,
+            bgm_only: self.store.data.bgm_only,
+            wechat_format: self.store.data.wechat_format,
         };
         let events = Arc::clone(&self.events);
         let cancel = Arc::clone(&self.cancel);
@@ -259,6 +267,11 @@ impl AppState {
                 let _ = self.store.save();
                 self.redraw();
             }
+            HitId::ChkBgm => {
+                self.store.data.bgm_only = !self.store.data.bgm_only;
+                let _ = self.store.save();
+                self.redraw();
+            }
             HitId::ChkMix => {
                 self.store.data.whole_mix = !self.store.data.whole_mix;
                 let _ = self.store.save();
@@ -274,6 +287,21 @@ impl AppState {
                 if !files.is_empty() {
                     self.start_batch(files);
                 }
+            }
+            HitId::FmtWechatHtml => {
+                self.store.data.wechat_format = WechatFormat::Html;
+                let _ = self.store.save();
+                self.redraw();
+            }
+            HitId::FmtWechatPdf => {
+                self.store.data.wechat_format = WechatFormat::Pdf;
+                let _ = self.store.save();
+                self.redraw();
+            }
+            HitId::FmtWechatBoth => {
+                self.store.data.wechat_format = WechatFormat::Both;
+                let _ = self.store.save();
+                self.redraw();
             }
             HitId::BtnClear => {
                 self.set_input_text("");

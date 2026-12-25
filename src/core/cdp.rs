@@ -177,12 +177,20 @@ pub struct CdpSigner {
 
 impl CdpSigner {
     pub fn launch(base_dir: &Path, show_browser: bool, cancelled: &AtomicBool) -> Result<Self, String> {
+        let mut signer = Self::launch_blank(base_dir, ".pw-profile", show_browser, cancelled)?;
+        let nav = format!(r#"{{"url":{}}}"#, json::quote(HOME));
+        let _ = signer.call("Page.navigate", &nav, Duration::from_secs(15), cancelled);
+        signer.wait_for_secsdk(show_browser, cancelled)?;
+        Ok(signer)
+    }
+
+    pub(crate) fn launch_blank(base_dir: &Path, profile_name: &str, show_browser: bool, cancelled: &AtomicBool) -> Result<Self, String> {
         let exe = find_browser_exe(base_dir).ok_or_else(|| {
-            "缺少浏览器（未找到 Chrome / Edge），无法初始化抖音签名会话。".to_owned()
+            "未找到 Chrome 或 Edge，请安装浏览器后重试。".to_owned()
         })?;
         let port = free_port()?;
-        let profile = base_dir.join(".pw-profile");
-        let _ = std::fs::create_dir_all(&profile);
+        let profile = base_dir.join(profile_name);
+        std::fs::create_dir_all(&profile).map_err(|_| "无法创建浏览器目录，请检查程序目录的写入权限。")?;
 
         let mut cmd = Command::new(&exe);
         cmd.arg(format!("--remote-debugging-port={port}"))
@@ -236,14 +244,10 @@ impl CdpSigner {
                 return Err(e);
             }
         };
-        let mut signer = Self { child, ws, next_id: 1 };
-        let nav = format!(r#"{{"url":{}}}"#, json::quote(HOME));
-        let _ = signer.call("Page.navigate", &nav, Duration::from_secs(15), cancelled);
-        signer.wait_for_secsdk(show_browser, cancelled)?;
-        Ok(signer)
+        Ok(Self { child, ws, next_id: 1 })
     }
 
-    fn call(&mut self, method: &str, params_json: &str, timeout: Duration, cancelled: &AtomicBool) -> Result<JsonVal, String> {
+    pub(crate) fn call(&mut self, method: &str, params_json: &str, timeout: Duration, cancelled: &AtomicBool) -> Result<JsonVal, String> {
         let id = self.next_id;
         self.next_id += 1;
         let payload = format!(r#"{{"id":{id},"method":{},"params":{params_json}}}"#, json::quote(method));

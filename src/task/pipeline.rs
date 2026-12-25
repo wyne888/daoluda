@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::bcut;
 use crate::board::BoardEvent;
 use crate::douyin::{
-    base_params, collect_mix_ids, iter_detail_media, DouyinSigner, DETAIL_API,
+    base_params, collect_mix_ids, has_images, iter_detail_bgm, iter_detail_media, pick_bgm_url,
+    DouyinSigner, DETAIL_API,
 };
 use crate::download::{detect_audio_extension, download_file};
 use crate::json::JsonVal;
@@ -14,6 +15,7 @@ use crate::site::{
     resolve_target, safe_name_for, MediaItem, Platform, ResolveOutcome, SiteResolver,
 };
 use crate::twitter::iter_tweet_media;
+use crate::wechat::{self, WechatFormat};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BatchSummary {
@@ -31,6 +33,8 @@ pub struct BatchOptions {
     pub whole_mix: bool,
     pub show_browser: bool,
     pub extract_subtitle: bool,
+    pub bgm_only: bool,
+    pub wechat_format: WechatFormat,
 }
 
 pub fn run_batch<R, S, F, E>(
@@ -121,6 +125,37 @@ where
                 cancelled,
                 &emit,
             ),
+            Platform::Xiaohongshu if opts.bgm_only => {
+                Err("小红书暂不支持单独下载背景音乐，请取消「仅下载BGM」后重试。".to_owned())
+            }
+            Platform::Xiaohongshu => resolver.fetch_xiaohongshu_media(target).and_then(|items| {
+                process_media_items(
+                    &items,
+                    &target.id,
+                    target.platform,
+                    opts,
+                    &mut seen_idx,
+                    &mut summary,
+                    cancelled,
+                    &emit,
+                )
+            }),
+            Platform::Wechat if opts.bgm_only => {
+                Err("请取消「仅下载BGM」后再导出公众号文章。".to_owned())
+            }
+            Platform::Wechat => wechat::export(
+                target, opts.wechat_format, &opts.base_dir, &opts.out_dir, cancelled,
+                |detail| emit(BoardEvent::ArticleStatus { detail }),
+                |name, size, skipped| {
+                    if skipped {
+                        summary.skip += 1;
+                        emit(BoardEvent::ItemSkip { name, size });
+                    } else {
+                        summary.ok += 1;
+                        emit(BoardEvent::ItemDone { name, size, live_index: None });
+                    }
+                },
+            ),
             Platform::LocalMedia => process_local_media_target(
                 &target.id,
                 opts,
@@ -164,35 +199,68 @@ where
     F: FnOnce() -> Result<S, String>,
     E: Fn(BoardEvent) + Sync,
 {
-    let mut detail_opt = if !opts.show_browser {
+    let share_detail = if !opts.show_browser {
         resolver.fetch_douyin_share(aid).ok().flatten()
     } else {
         None
     };
 
-    let need_signer = detail_opt.is_none() || opts.whole_mix;
-    if need_signer && signer_slot.is_none() {
-        emit(BoardEvent::Connecting { index });
-        let factory = make_signer.take().ok_or_else(|| "signer unavailable".to_owned())?;
-        *signer_slot = Some(factory()?);
-        emit(BoardEvent::Resolving { index: Some(index), aweme_id: aid.to_owned() });
-    }
+    let need_api_detail = match &share_detail {
+        None => true,
+        Some(d) if opts.bgm_only => pick_bgm_url(d).is_none(),
+        Some(d) => has_images(d),
+    };
+    let need_signer = need_api_detail || opts.whole_mix;
 
-    if detail_opt.is_none() {
-        let signer = signer_slot.as_mut().ok_or_else(|| "signer unavailable".to_owned())?;
-        let mut p = base_params();
-        p.push(("aweme_id", aid.to_owned()));
-        p.push(("request_source", "600".to_owned()));
-        p.push(("origin_type", "video_page".to_owned()));
-        let j = signer.get_json(DETAIL_API, &p, cancelled)?;
-        detail_opt = j.get("aweme_detail").cloned();
+    let mut detail_opt = share_detail;
+    if need_signer {
+        let api_res: Result<(), String> = (|| {
+            if signer_slot.is_none() {
+                emit(BoardEvent::Connecting { index });
+                let factory = make_signer.take().ok_or_else(|| "signer unavailable".to_owned())?;
+                *signer_slot = Some(factory()?);
+                emit(BoardEvent::Resolving { index: Some(index), aweme_id: aid.to_owned() });
+            }
+            if need_api_detail {
+                let signer = signer_slot.as_mut().ok_or_else(|| "signer unavailable".to_owned())?;
+                let mut p = base_params();
+                p.push(("aweme_id", aid.to_owned()));
+                p.push(("request_source", "600".to_owned()));
+                p.push(("origin_type", "video_page".to_owned()));
+                let j = signer.get_json(DETAIL_API, &p, cancelled)?;
+                if let Some(api_detail) = j.get("aweme_detail").cloned() {
+                    detail_opt = Some(api_detail);
+                }
+            }
+            Ok(())
+        })();
+        match api_res {
+            Ok(()) => {}
+            Err(e) if e == "cancelled" => return Err(e),
+            Err(e) => {
+                let can_fallback = !opts.whole_mix
+                    && detail_opt
+                        .as_ref()
+                        .is_some_and(|d| !opts.bgm_only || pick_bgm_url(d).is_some());
+                if !can_fallback {
+                    return Err(e);
+                }
+            }
+        }
     }
 
     let detail = detail_opt.ok_or_else(|| {
         "未获取到作品，请确认作品公开可见，或在选项中开启「显示浏览器」重试。".to_owned()
     })?;
-    let primary = iter_detail_media(&detail);
+    let primary = if opts.bgm_only {
+        iter_detail_bgm(&detail)
+    } else {
+        iter_detail_media(&detail)
+    };
     if primary.is_empty() {
+        if opts.bgm_only {
+            return Err("这条作品没有可单独下载的背景音乐。".to_owned());
+        }
         if detail.get("room_data").is_some_and(JsonVal::is_truthy)
             || detail.get("live_room").is_some_and(JsonVal::is_truthy)
             || detail.get("prediction_start_time").is_some_and(JsonVal::is_truthy)
@@ -244,7 +312,11 @@ where
                 match signer.get_json(DETAIL_API, &mp, cancelled) {
                     Ok(mj) => {
                         if let Some(md) = mj.get("aweme_detail") {
-                            let mut items = iter_detail_media(md);
+                            let mut items = if opts.bgm_only {
+                                iter_detail_bgm(md)
+                            } else {
+                                iter_detail_media(md)
+                            };
                             for it in &mut items {
                                 if it.tag == "video" {
                                     it.tag = "mix".to_owned();
@@ -289,6 +361,9 @@ where
     R: SiteResolver,
     E: Fn(BoardEvent) + Sync,
 {
+    if opts.bgm_only {
+        return Err("X 推文没有单独的背景音乐，请取消「仅下载BGM」后下载视频。".to_owned());
+    }
     let tweet = resolver.fetch_twitter_detail(tweet_id)?;
     let items = iter_tweet_media(&tweet);
     if items.is_empty() {
@@ -365,16 +440,25 @@ fn process_media_items<E: Fn(BoardEvent) + Sync>(
             *entry
         };
         let item_res: Result<(), String> = (|| {
-            if let Some(li) = m.live_index {
-                if m.url.is_empty() {
+            if m.url.is_empty() {
+                if let Some(li) = m.live_index {
                     return Err(format!("第 {li} 张实况照片缺少视频地址，请重新复制作品链接后重试。"));
                 }
+                return Err(format!("第 {idx} 张图片缺少下载地址，请重新复制笔记链接后重试。"));
             }
             let ext = match &m.ext {
                 Some(e) => e.clone(),
                 None => detect_audio_extension(&m.url, m.referer)?.to_owned(),
             };
-            let suffix = if idx > 1 && m.live_index.is_none() { idx } else { 0 };
+            let suffix = if idx > 1
+                && platform != Platform::Xiaohongshu
+                && m.live_index.is_none()
+                && !matches!(m.tag.as_str(), "bgm" | "audio")
+            {
+                idx
+            } else {
+                0
+            };
             let name = safe_name_for(&m.desc, src_id, &m.tag, &ext, suffix, platform.default_stem());
             let path = opts.out_dir.join(&name);
             emit(BoardEvent::FileStart {

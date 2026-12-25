@@ -153,13 +153,119 @@ pub fn resolve_url<R: SiteResolver>(url: &str, resolver: &R) -> Result<ResolveOu
     Ok(ResolveOutcome::Unrecognized)
 }
 
+pub fn has_images(detail: &JsonVal) -> bool {
+    detail
+        .get("images")
+        .and_then(JsonVal::as_arr)
+        .is_some_and(|a| !a.is_empty())
+        || detail
+            .get("original_images")
+            .and_then(JsonVal::as_arr)
+            .is_some_and(|a| !a.is_empty())
+}
+
+fn is_http_url(s: &str) -> bool {
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+fn unwrap_nested_media_url(url: &str) -> Option<String> {
+    for marker in ["video_id=https://", "video_id=http://"] {
+        if let Some(pos) = url.find(marker) {
+            let start = pos + "video_id=".len();
+            let rest = &url[start..];
+            let end = rest.find('&').unwrap_or(rest.len());
+            let inner = &rest[..end];
+            if is_http_url(inner) {
+                return Some(inner.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn first_url(obj: Option<&JsonVal>) -> Option<String> {
-    obj?.get("url_list")?
-        .as_arr()?
-        .first()?
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.replace("/playwm/", "/play/"))
+    let urls = obj?.get("url_list")?.as_arr()?;
+    for u in urls {
+        if let Some(s) = u.as_str().filter(|s| !s.is_empty()) {
+            if unwrap_nested_media_url(s).is_some() {
+                continue;
+            }
+            return Some(s.replace("/playwm/", "/play/"));
+        }
+    }
+    None
+}
+
+pub fn pick_bgm_url(detail: &JsonVal) -> Option<String> {
+    if let Some(play_url) = detail.get("music").and_then(|m| m.get("play_url")) {
+        if let Some(urls) = play_url.get("url_list").and_then(JsonVal::as_arr) {
+            for u in urls {
+                if let Some(s) = u.as_str().filter(|s| is_http_url(s)) {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+        if let Some(uri) = play_url
+            .get("uri")
+            .and_then(JsonVal::as_str)
+            .filter(|s| is_http_url(s))
+        {
+            return Some(uri.to_owned());
+        }
+    }
+    if has_images(detail) {
+        if let Some(play_addr) = detail.get("video").and_then(|v| v.get("play_addr")) {
+            if let Some(uri) = play_addr
+                .get("uri")
+                .and_then(JsonVal::as_str)
+                .filter(|s| is_http_url(s))
+            {
+                return Some(uri.to_owned());
+            }
+            if let Some(urls) = play_addr.get("url_list").and_then(JsonVal::as_arr) {
+                for u in urls {
+                    if let Some(s) = u.as_str() {
+                        if let Some(inner) = unwrap_nested_media_url(s) {
+                            return Some(inner);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn bgm_desc(detail: &JsonVal) -> String {
+    let desc = detail.get("desc").and_then(JsonVal::as_str).unwrap_or("").trim();
+    if !desc.is_empty() {
+        return desc.to_owned();
+    }
+    let title = detail
+        .get("music")
+        .and_then(|m| m.get("title"))
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .trim();
+    if !title.is_empty() {
+        return title.to_owned();
+    }
+    "背景音乐".to_owned()
+}
+
+pub fn iter_detail_bgm(detail: &JsonVal) -> Vec<MediaItem> {
+    let Some(url) = pick_bgm_url(detail) else {
+        return Vec::new();
+    };
+    vec![MediaItem {
+        url,
+        ext: None,
+        tag: "bgm".to_owned(),
+        desc: bgm_desc(detail),
+        live_index: None,
+        count: 1,
+        referer: Some(HOME),
+    }]
 }
 
 pub fn pick_video_url(detail: &JsonVal) -> Option<(String, &'static str)> {
@@ -253,24 +359,39 @@ pub fn iter_detail_media(detail: &JsonVal) -> Vec<MediaItem> {
         }
     }
 
-    if let Some((vid_url, vid_ext)) = pick_video_url(detail) {
-        let music_urls = detail
-            .get("music")
-            .and_then(|m| m.get("play_url"))
-            .and_then(|p| p.get("url_list"))
-            .and_then(JsonVal::as_arr);
-        let is_music = !media.is_empty()
-            && music_urls
-                .is_some_and(|urls| urls.iter().any(|u| u.as_str() == Some(vid_url.as_str())));
+    let bgm_url = if !media.is_empty() { pick_bgm_url(detail) } else { None };
+    if let Some(ref bgm) = bgm_url {
         media.push(MediaItem {
-            url: vid_url,
-            ext: if is_music { None } else { Some(vid_ext.to_owned()) },
-            tag: if is_music { "audio".to_owned() } else { "video".to_owned() },
-            desc: if desc.is_empty() { "视频".to_owned() } else { desc },
+            url: bgm.clone(),
+            ext: None,
+            tag: "bgm".to_owned(),
+            desc: bgm_desc(detail),
             live_index: None,
             count: 0,
             referer: Some(HOME),
         });
+    }
+
+    if let Some((vid_url, vid_ext)) = pick_video_url(detail) {
+        let is_duplicate_bgm = bgm_url.as_deref() == Some(vid_url.as_str())
+            || (!media.is_empty()
+                && detail
+                    .get("music")
+                    .and_then(|m| m.get("play_url"))
+                    .and_then(|p| p.get("url_list"))
+                    .and_then(JsonVal::as_arr)
+                    .is_some_and(|urls| urls.iter().any(|u| u.as_str() == Some(vid_url.as_str()))));
+        if !is_duplicate_bgm {
+            media.push(MediaItem {
+                url: vid_url,
+                ext: Some(vid_ext.to_owned()),
+                tag: "video".to_owned(),
+                desc: if desc.is_empty() { "视频".to_owned() } else { desc },
+                live_index: None,
+                count: 0,
+                referer: Some(HOME),
+            });
+        }
     }
 
     let total = media.len();

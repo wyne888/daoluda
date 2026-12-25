@@ -1,4 +1,5 @@
 use daoluda::board::{Status, TaskBoard};
+use daoluda::wechat::WechatFormat;
 
 use super::canvas::{argb, Canvas, RectF};
 use super::win32::{GetClientRect, Hdc, Hwnd, Rect};
@@ -34,9 +35,13 @@ const WHITE: u32 = argb(255, 255, 255, 255);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitId {
     ChkSub,
+    ChkBgm,
     ChkMix,
     ChkBrowser,
     BtnLocalSub,
+    FmtWechatHtml,
+    FmtWechatPdf,
+    FmtWechatBoth,
     BtnClear,
     BtnPaste,
     BtnDir,
@@ -56,13 +61,22 @@ pub struct UiLayout {
     pub edit_well: RectF,
     pub edit_rect: Rect,
     pub card_rect: RectF,
+    pub wechat_fmt_group: Option<RectF>,
     pub drawer_bar: RectF,
     pub list_panel: Option<RectF>,
     pub hits: Vec<HitRegion>,
 }
 
 impl UiLayout {
-    pub fn compute(w: i32, h: i32, dpi: i32, expanded: bool, busy: bool, has_input: bool) -> Self {
+    pub fn compute(
+        w: i32,
+        h: i32,
+        dpi: i32,
+        expanded: bool,
+        busy: bool,
+        has_input: bool,
+        show_wechat_format: bool,
+    ) -> Self {
         let sc = |px: f32| px * (dpi as f32) / 96.0;
         let m = sc(20.0);
         let fw = w as f32;
@@ -70,17 +84,19 @@ impl UiLayout {
 
         let chk_y = sc(12.0);
         let chk_h = sc(28.0);
-        let w_sub = sc(122.0);
-        let w_mix = sc(82.0);
-        let w_brw = sc(96.0);
-        let gap = sc(8.0);
+        let w_sub = sc(118.0);
+        let w_bgm = sc(94.0);
+        let w_mix = sc(78.0);
+        let w_brw = sc(90.0);
+        let gap = sc(7.0);
 
         let r_sub = RectF::new(m, chk_y, w_sub, chk_h);
-        let r_mix = RectF::new(r_sub.x + r_sub.w + gap, chk_y, w_mix, chk_h);
+        let r_bgm = RectF::new(r_sub.x + r_sub.w + gap, chk_y, w_bgm, chk_h);
+        let r_mix = RectF::new(r_bgm.x + r_bgm.w + gap, chk_y, w_mix, chk_h);
         let r_brw = RectF::new(r_mix.x + r_mix.w + gap, chk_y, w_brw, chk_h);
 
         let card = RectF::new(m, sc(50.0), (fw - m * 2.0).max(sc(280.0)), sc(184.0));
-        let w_local = sc(108.0);
+        let w_local = sc(102.0);
         let r_local = RectF::new((card.x + card.w - w_local).max(r_brw.x + r_brw.w + gap), chk_y, w_local, chk_h);
         let pad = sc(16.0);
         let inner_x = card.x + pad;
@@ -90,6 +106,15 @@ impl UiLayout {
         let pill_h = sc(28.0);
         let r_paste = RectF::new(inner_r - sc(84.0), tool_y, sc(84.0), pill_h);
         let r_clear = RectF::new(r_paste.x - gap - sc(54.0), tool_y, sc(54.0), pill_h);
+
+        let seg_pad = sc(2.0);
+        let w_html = sc(48.0);
+        let w_pdf = sc(42.0);
+        let w_both = sc(74.0);
+        let seg_w = w_html + w_pdf + w_both + seg_pad * 2.0;
+        let wechat_fmt_group = show_wechat_format.then(|| {
+            RectF::new(r_clear.x - sc(10.0) - seg_w, tool_y, seg_w, pill_h)
+        });
 
         let well = RectF::new(inner_x, card.y + sc(49.0), (inner_r - inner_x).max(sc(100.0)), sc(78.0));
         let inset = sc(7.0).round() as i32;
@@ -114,8 +139,9 @@ impl UiLayout {
             None
         };
 
-        let hits = vec![
+        let mut hits = vec![
             HitRegion { id: HitId::ChkSub, rect: r_sub, disabled: busy },
+            HitRegion { id: HitId::ChkBgm, rect: r_bgm, disabled: busy },
             HitRegion { id: HitId::ChkMix, rect: r_mix, disabled: busy },
             HitRegion { id: HitId::ChkBrowser, rect: r_brw, disabled: busy },
             HitRegion { id: HitId::BtnLocalSub, rect: r_local, disabled: busy },
@@ -126,8 +152,18 @@ impl UiLayout {
             HitRegion { id: HitId::BtnAction, rect: r_action, disabled: false },
             HitRegion { id: HitId::TogglePanel, rect: drawer, disabled: false },
         ];
+        if let Some(grp) = wechat_fmt_group {
+            let sy = grp.y + seg_pad;
+            let sh = grp.h - seg_pad * 2.0;
+            let x0 = grp.x + seg_pad;
+            let x1 = x0 + w_html;
+            let x2 = x1 + w_pdf;
+            hits.push(HitRegion { id: HitId::FmtWechatHtml, rect: RectF::new(x0, sy, w_html, sh), disabled: busy });
+            hits.push(HitRegion { id: HitId::FmtWechatPdf, rect: RectF::new(x1, sy, w_pdf, sh), disabled: busy });
+            hits.push(HitRegion { id: HitId::FmtWechatBoth, rect: RectF::new(x2, sy, w_both, sh), disabled: busy });
+        }
 
-        Self { edit_well: well, edit_rect, card_rect: card, drawer_bar: drawer, list_panel, hits }
+        Self { edit_well: well, edit_rect, card_rect: card, wechat_fmt_group, drawer_bar: drawer, list_panel, hits }
     }
 
     pub fn hit_test(&self, x: i32, y: i32) -> Option<HitRegion> {
@@ -144,8 +180,11 @@ pub struct PaintState<'a> {
     pub dpi: i32,
     pub save_dir: &'a str,
     pub extract_subtitle: bool,
+    pub bgm_only: bool,
     pub whole_mix: bool,
     pub show_browser: bool,
+    pub wechat_format: WechatFormat,
+    pub show_wechat_format: bool,
     pub panel_expanded: bool,
     pub busy: bool,
     pub cancelling: bool,
@@ -169,11 +208,20 @@ impl PaintState<'_> {
         unsafe { GetClientRect(self.hwnd, &mut rc); }
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
-        let layout = UiLayout::compute(w, h, self.dpi, self.panel_expanded, self.busy, self.has_input);
+        let layout = UiLayout::compute(
+            w,
+            h,
+            self.dpi,
+            self.panel_expanded,
+            self.busy,
+            self.has_input,
+            self.show_wechat_format,
+        );
         let cv = Canvas::new(hdc, w, h);
         cv.clear(BG_APP);
 
         self.draw_toggle_chip(&cv, &layout, HitId::ChkSub, "提取字幕 (必剪)", self.extract_subtitle);
+        self.draw_toggle_chip(&cv, &layout, HitId::ChkBgm, "仅下载BGM", self.bgm_only);
         self.draw_toggle_chip(&cv, &layout, HitId::ChkMix, "整个合集", self.whole_mix);
         self.draw_toggle_chip(&cv, &layout, HitId::ChkBrowser, "显示浏览器", self.show_browser);
         self.draw_btn(&cv, &layout, HitId::BtnLocalSub, "提取本地字幕", BtnKind::Secondary);
@@ -181,7 +229,11 @@ impl PaintState<'_> {
         let card = layout.card_rect;
         cv.fill_round(card, self.sc(12.0), SURFACE);
         cv.stroke_round(card, self.sc(12.0), BORDER, 1.0);
-        cv.draw_text("链接或本地文件", RectF::new(layout.edit_well.x, card.y + self.sc(13.0), self.sc(160.0), self.sc(28.0)), self.sc(13.5), true, INK, 0);
+        cv.draw_text("链接或本地文件", RectF::new(layout.edit_well.x, card.y + self.sc(13.0), self.sc(110.0), self.sc(28.0)), self.sc(13.5), true, INK, 0);
+
+        if let Some(grp) = layout.wechat_fmt_group {
+            self.draw_wechat_format_picker(&cv, &layout, grp);
+        }
 
         self.draw_btn(&cv, &layout, HitId::BtnClear, "清空", BtnKind::Secondary);
         self.draw_btn(&cv, &layout, HitId::BtnPaste, "粘贴链接", BtnKind::Tinted);
@@ -231,6 +283,44 @@ impl PaintState<'_> {
         cv.fill_ellipse(dot_x, dot_y, dot_sz, dot_sz, if checked { CRIMSON } else { BORDER_STRONG });
         let tr = RectF::new(dot_x + dot_sz + self.sc(5.5), r.y, r.w - dot_sz - self.sc(19.0), r.h);
         cv.draw_text(label, tr, self.sc(11.8), checked, if self.busy { DISABLED } else { txt }, 0);
+    }
+
+    fn draw_wechat_format_picker(&self, cv: &Canvas, layout: &UiLayout, grp: RectF) {
+        let lbl_w = self.sc(42.0);
+        let lbl_r = RectF::new(grp.x - self.sc(6.0) - lbl_w, grp.y, lbl_w, grp.h);
+        cv.draw_text("公众号", lbl_r, self.sc(11.6), false, if self.busy { DISABLED } else { MUTED }, 2);
+
+        cv.fill_round(grp, self.sc(8.0), BG_APP);
+        cv.stroke_round(grp, self.sc(8.0), BORDER, 1.0);
+
+        let segments = [
+            (HitId::FmtWechatHtml, WechatFormat::Html, "HTML"),
+            (HitId::FmtWechatPdf, WechatFormat::Pdf, "PDF"),
+            (HitId::FmtWechatBoth, WechatFormat::Both, "HTML+PDF"),
+        ];
+        let seg_rad = self.sc(6.0);
+        for (id, fmt, label) in segments {
+            let r = layout.rect_of(id);
+            let active = self.wechat_format == fmt;
+            let hov = self.hovered == Some(id) && !self.busy;
+            if active {
+                let bg = if hov { CRIMSON_BG_HOV } else { CRIMSON_BG };
+                cv.fill_round(r, seg_rad, bg);
+                cv.stroke_round(r, seg_rad, CRIMSON_BORDER, 1.0);
+            } else if hov {
+                cv.fill_round(r, seg_rad, SURFACE);
+            }
+            let txt_col = if self.busy {
+                DISABLED
+            } else if active {
+                CRIMSON_PRS
+            } else if hov {
+                INK
+            } else {
+                MUTED
+            };
+            cv.draw_text(label, r, self.sc(11.4), active, txt_col, 1);
+        }
     }
 
     fn draw_btn(&self, cv: &Canvas, layout: &UiLayout, id: HitId, label: &str, kind: BtnKind) {
@@ -317,7 +407,7 @@ impl PaintState<'_> {
         if !has_rows {
             let cy = panel.y + panel.h * 0.5;
             cv.draw_text("暂无下载任务", RectF::new(panel.x, cy - self.sc(22.0), panel.w, self.sc(24.0)), self.sc(13.5), true, INK, 1);
-            cv.draw_text("粘贴抖音 / X 链接或拖入本地视频，点击「开始下载」", RectF::new(panel.x, cy + self.sc(4.0), panel.w, self.sc(22.0)), self.sc(12.2), false, MUTED, 1);
+            cv.draw_text("粘贴公众号文章、抖音、小红书或 X 链接，点击「开始下载」", RectF::new(panel.x, cy + self.sc(4.0), panel.w, self.sc(22.0)), self.sc(12.2), false, MUTED, 1);
             return;
         }
         let Some(board) = self.board else { return };

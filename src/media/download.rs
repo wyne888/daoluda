@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::http::{self, ResponseMeta};
 use crate::site::{MOBILE_UA, UA};
+use crate::xiaohongshu;
 
 fn ua_for(url: &str) -> &'static str {
     if url.contains("snssdk.com") { MOBILE_UA } else { UA }
@@ -35,6 +36,16 @@ fn check_media_response(meta: &ResponseMeta) -> Result<(), String> {
     Ok(())
 }
 
+fn audio_ext_from_url(url: &str) -> Option<&'static str> {
+    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    for ext in [".mp3", ".m4a", ".aac", ".ogg", ".flac", ".wav"] {
+        if path.ends_with(ext) {
+            return Some(ext);
+        }
+    }
+    None
+}
+
 pub fn detect_audio_extension(url: &str, referer: Option<&str>) -> Result<&'static str, String> {
     let headers = build_headers(referer, Some("bytes=0-15"));
     let resp = http::request("GET", url, ua_for(url), &headers, None, 15_000)?;
@@ -42,10 +53,38 @@ pub fn detect_audio_extension(url: &str, referer: Option<&str>) -> Result<&'stat
     if resp.body.len() >= 8 && &resp.body[4..8] == b"ftyp" {
         return Ok(".m4a");
     }
-    if resp.body.starts_with(b"ID3")
-        || resp.meta.content_type.to_ascii_lowercase().starts_with("audio/mpeg")
-    {
+    if resp.body.starts_with(b"ID3") {
         return Ok(".mp3");
+    }
+    if resp.body.len() >= 2 && resp.body[0] == 0xFF {
+        if (resp.body[1] & 0xF6) == 0xF0 {
+            return Ok(".aac");
+        }
+        if (resp.body[1] & 0xE0) == 0xE0 && (resp.body[1] & 0x06) != 0 {
+            return Ok(".mp3");
+        }
+    }
+    if resp.body.starts_with(b"OggS") {
+        return Ok(".ogg");
+    }
+    if resp.body.starts_with(b"fLaC") {
+        return Ok(".flac");
+    }
+    if resp.body.len() >= 12 && &resp.body[0..4] == b"RIFF" && &resp.body[8..12] == b"WAVE" {
+        return Ok(".wav");
+    }
+    let ct = resp.meta.content_type.to_ascii_lowercase();
+    if ct.starts_with("audio/mpeg") {
+        return Ok(".mp3");
+    }
+    if ct.starts_with("audio/mp4") || ct.starts_with("audio/x-m4a") {
+        return Ok(".m4a");
+    }
+    if ct.starts_with("audio/aac") {
+        return Ok(".aac");
+    }
+    if let Some(ext) = audio_ext_from_url(&resp.meta.final_url).or_else(|| audio_ext_from_url(url)) {
+        return Ok(ext);
     }
     Err("无法识别背景音乐格式，请重新复制作品链接后重试。".to_owned())
 }
@@ -79,7 +118,9 @@ pub fn download_file<F>(
 where
     F: Fn(u64, u64) + Sync,
 {
-    let total = probe_total_size(url, referer)?;
+    let single_image = referer == Some(xiaohongshu::HOME)
+        && matches!(path.extension().and_then(|e| e.to_str()), Some("jpg" | "png" | "webp"));
+    let total = if single_image { 0 } else { probe_total_size(url, referer)? };
     if total > 0 && fs::metadata(path).map(|m| m.len()).unwrap_or(0) == total {
         return Ok((total, true));
     }
@@ -166,6 +207,9 @@ fn download_single<F: Fn(u64, u64)>(
         Err(e) => Err(e),
         Ok(m) => {
             check_media_response(&m)?;
+            if m.status != 200 || m.content_length.is_some_and(|len| len != done) {
+                return Err("文件不完整，请重试。".to_owned());
+            }
             Ok((done, false))
         }
     }

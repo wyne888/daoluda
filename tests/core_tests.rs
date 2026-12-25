@@ -13,17 +13,19 @@ use daoluda::bcut::{format_srt, format_srt_timestamp, parse_bcut_result_json};
 use daoluda::board::{BoardEvent, ConfigStore, Status, TaskBoard};
 use daoluda::cdp::CdpSigner;
 use daoluda::douyin::{
-    iter_detail_media, looks_like_douyin, parse_router_data_detail, pick_video_url, safe_name,
-    DouyinSigner,
+    iter_detail_bgm, iter_detail_media, looks_like_douyin, parse_router_data_detail, pick_bgm_url,
+    pick_video_url, safe_name, DouyinSigner,
 };
 use daoluda::download::download_file;
 use daoluda::json::{self, JsonVal};
 use daoluda::pipeline::{run_batch, BatchOptions};
 use daoluda::site::{
-    download_inputs, extract_links, looks_like_supported_input, resolve_target, Platform,
-    ResolveOutcome, SiteResolver, WinHttpResolver,
+    download_inputs, extract_links, has_wechat_input, looks_like_supported_input, resolve_target,
+    MediaItem, Platform, ResolveOutcome, ResolvedTarget, SiteResolver, WinHttpResolver,
 };
 use daoluda::twitter::{extract_tweet_id, is_twitter_url, iter_tweet_media};
+use daoluda::wechat::WechatFormat;
+use daoluda::xiaohongshu::parse_media;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -34,18 +36,23 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 struct FakeResolver {
     redirects: HashMap<String, String>,
+    shares: HashMap<String, JsonVal>,
     tweets: HashMap<String, JsonVal>,
 }
 
 impl FakeResolver {
     fn with_redirects(redirects: HashMap<String, String>) -> Self {
-        Self { redirects, tweets: HashMap::new() }
+        Self { redirects, shares: HashMap::new(), tweets: HashMap::new() }
     }
 }
 
 impl SiteResolver for FakeResolver {
     fn resolve_final_url(&self, url: &str) -> Result<String, String> {
         Ok(self.redirects.get(url).cloned().unwrap_or_else(|| url.to_owned()))
+    }
+
+    fn fetch_douyin_share(&self, aweme_id: &str) -> Result<Option<JsonVal>, String> {
+        Ok(self.shares.get(aweme_id).cloned())
     }
 
     fn fetch_twitter_detail(&self, tweet_id: &str) -> Result<JsonVal, String> {
@@ -76,7 +83,7 @@ impl DouyinSigner for FakeSigner {
     }
 }
 
-fn spawn_range_server(payload: Vec<u8>) -> String {
+fn spawn_range_server_typed(payload: Vec<u8>, content_type: &'static str, path_name: &'static str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
@@ -99,7 +106,7 @@ fn spawn_range_server(payload: Vec<u8>) -> String {
                         };
                         let chunk = &data[lo..=hi];
                         let hdr = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nContent-Range: bytes {lo}-{hi}/{}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Range: bytes {lo}-{hi}/{}\r\nConnection: close\r\n\r\n",
                             chunk.len(),
                             data.len()
                         );
@@ -109,7 +116,7 @@ fn spawn_range_server(payload: Vec<u8>) -> String {
                     }
                 }
                 let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     data.len()
                 );
                 let _ = s.write_all(hdr.as_bytes());
@@ -117,7 +124,11 @@ fn spawn_range_server(payload: Vec<u8>) -> String {
             });
         }
     });
-    format!("http://127.0.0.1:{port}/video.mp4")
+    format!("http://127.0.0.1:{port}/{path_name}")
+}
+
+fn spawn_range_server(payload: Vec<u8>) -> String {
+    spawn_range_server_typed(payload, "video/mp4", "video.mp4")
 }
 
 #[test]
@@ -192,6 +203,184 @@ fn link_parsing_and_id_resolution() {
         resolve_target("https://x.com/NVIDIAAI", &resolver).unwrap(),
         ResolveOutcome::Unsupported(_)
     ));
+}
+
+#[test]
+fn wechat_article_links_are_canonical_and_keep_only_public_parameters() {
+    let url = "https://mp.weixin.qq.com/s/nY-VJTISVxJn5fyXiuXWVg";
+    let share = format!("转发 [{url}]({url})，https://x.com/user/status/123456");
+    assert!(looks_like_supported_input(&share));
+    assert_eq!(download_inputs(&share), [url, "https://x.com/user/status/123456"]);
+    let resolver = FakeResolver::with_redirects(HashMap::new());
+    let ResolveOutcome::Found(t) = resolve_target(&format!("{url}?scene=1#rd"), &resolver).unwrap()
+        else { panic!() };
+    assert_eq!(t.platform, Platform::Wechat);
+    assert_eq!(t.id, "nY-VJTISVxJn5fyXiuXWVg");
+    assert_eq!(t.canonical_url.as_deref(), Some(url));
+
+    let long = "http://mp.weixin.qq.com/s?__biz=Aa12%3D%3D&amp;mid=31415&idx=1&sn=abcdef0123456789&pass_ticket=private#rd";
+    let ResolveOutcome::Found(t) = resolve_target(long, &resolver).unwrap() else { panic!() };
+    assert_eq!(t.canonical_url.as_deref(), Some("https://mp.weixin.qq.com/s?__biz=Aa12%3D%3D&mid=31415&idx=1&sn=abcdef0123456789"));
+    assert!(!looks_like_supported_input("https://mp.weixin.qq.com.example.com/s/article"));
+    assert!(has_wechat_input(&share));
+    assert!(has_wechat_input(long));
+    assert!(!has_wechat_input("https://x.com/user/status/123456"));
+    assert!(!has_wechat_input("https://mp.weixin.qq.com.example.com/s/article"));
+    assert_eq!(WechatFormat::default(), WechatFormat::Html);
+    assert_eq!(WechatFormat::Html.extensions(), &[".html"]);
+    assert_eq!(WechatFormat::Pdf.extensions(), &[".pdf"]);
+    assert_eq!(WechatFormat::Both.extensions(), &[".html", ".pdf"]);
+    assert_eq!(WechatFormat::from_config_str("pdf"), Some(WechatFormat::Pdf));
+    assert_eq!(WechatFormat::from_config_str("both"), Some(WechatFormat::Both));
+    assert_eq!(WechatFormat::from_config_str("html"), Some(WechatFormat::Html));
+    assert_eq!(WechatFormat::from_config_str("unknown"), None);
+    for invalid in ["s/abc/def", "s?__biz=a&idx=2", "mp/profile_ext", "s/../../test"] {
+        assert!(matches!(
+            resolve_target(&format!("https://mp.weixin.qq.com/{invalid}"), &resolver).unwrap(),
+            ResolveOutcome::Unsupported(_)
+        ));
+    }
+}
+
+#[test]
+fn wechat_export_status_shows_progress_and_partial_failure() {
+    let mut board = TaskBoard::new(vec!["公众号".to_owned()]);
+    board.on_event(BoardEvent::Resolving { index: Some(0), aweme_id: "article".to_owned() });
+    board.on_event(BoardEvent::ArticleStatus { detail: "正在保存公众号配图 4/6".to_owned() });
+    assert!(board.rows[0].detail.contains("4/6"));
+    board.on_event(BoardEvent::ItemDone { name: "标题.html".to_owned(), size: 2048, live_index: None });
+    board.on_event(BoardEvent::ArticleStatus { detail: "正在生成 PDF".to_owned() });
+    board.on_event(BoardEvent::ItemFail { reason: "无法保存 PDF，请检查文件权限。".to_owned() });
+    board.on_event(BoardEvent::TargetDone);
+    assert_eq!(board.rows[0].status, Status::Failed);
+    assert!(board.rows[0].detail.contains("已保存 1 个文件"));
+    assert!(board.rows[0].detail.contains("无法保存 PDF"));
+}
+
+#[test]
+fn xiaohongshu_share_text_preserves_tokens_and_checks_short_link_destination() {
+    let share = r"30 【一条笔记】 😆 https\://www\.xiaohongshu.com/discovery/item/6b19778f000000000b007a0f?source=webshare&xsec_token=a%2Bb=&xsec_source=pc_share 这是一条视频";
+    assert!(looks_like_supported_input(share));
+    let short = "http://xhslink.com/a/abc";
+    let expected = "https://www.xiaohongshu.com/discovery/item/6b19778f000000000b007a0f?source=webshare&xsec_token=a%2Bb=&xsec_source=pc_share";
+    let inputs = download_inputs(&format!("{share} 90 【图集】 {short} https://x.com/test/status/123456"));
+    assert_eq!(inputs, [expected, short, "https://x.com/test/status/123456"]);
+    let resolver = FakeResolver::with_redirects(HashMap::from([
+        (short.to_owned(), expected.replace("/discovery/item/", "/explore/")),
+        (format!("{short}x"), expected.replace(".com/", ".com.example.org/")),
+    ]));
+    for input in &inputs[..2] {
+        let ResolveOutcome::Found(t) = resolve_target(input, &resolver).unwrap() else { panic!() };
+        assert_eq!(t.platform, Platform::Xiaohongshu);
+        assert_eq!(t.id, "6b19778f000000000b007a0f");
+        assert_eq!(t.canonical_url.as_deref(), Some(expected));
+    }
+    assert!(matches!(resolve_target(&format!("{short}x"), &resolver).unwrap(), ResolveOutcome::Unsupported(_)));
+    assert!(!looks_like_supported_input("https://www.xiaohongshu.com.evil.org/explore/1234"));
+    assert!(matches!(resolve_target("https://www.xiaohongshu.com/user/profile/123", &resolver).unwrap(), ResolveOutcome::Unsupported(_)));
+}
+
+fn xhs_html(fields: &str) -> String {
+    r#"<script>window.__INITIAL_STATE__ = {"other":undefined,"noteData":{"data":{"noteData":{
+        "noteId":"6b19778f000000000b007a0f", FIELDS
+    }}}};</script>"#.replace("FIELDS", fields)
+}
+
+#[test]
+fn xiaohongshu_video_wins_over_embedded_live_slides() {
+    let html = xhs_html(r#"
+        "type":"video","title":"test:undefined",
+        "video":{"media":{"stream":{"h264":[
+            {"format":"mp4","height":360,"width":240,"masterUrl":"https://v.xhscdn.com/small.mp4"},
+            {"format":"mp4","height":960,"width":720,"masterUrl":"http:\u002F\u002Fv.xhscdn.com/full.mp4?key=1&sig=a"}
+        ]}}},
+        "imageList":[{"livePhoto":true,"stream":{"h264":[{"masterUrl":"https://v.xhscdn.com/clip.mp4"}]}}]
+    "#);
+    let items = parse_media(&html, "6b19778f000000000b007a0f").unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].tag, "video");
+    assert_eq!(items[0].url, "https://v.xhscdn.com/full.mp4?key=1&sig=a");
+    assert_eq!(items[0].desc, "test:undefined");
+    assert_eq!(items[0].live_index, None);
+    assert!(json::parse(r#"{"other":undefined}"#).is_err());
+    assert!(parse_media(&html, "6b251c440000000026013ca6").is_err());
+    assert!(parse_media(&html.replace("\"media\"", "\"missing\""), "6b19778f000000000b007a0f").is_err());
+    let fallback = xhs_html(r#"
+        "type":"video","video":{"mediaV2":"{\"stream\":{\"h264\":[{\"master_url\":\"https://v.xhscdn.com/full.mp4\"}]}}"}
+    "#);
+    assert_eq!(parse_media(&fallback, "6b19778f000000000b007a0f").unwrap()[0].url, "https://v.xhscdn.com/full.mp4");
+}
+
+#[test]
+fn xiaohongshu_stills_and_live_clips_follow_original_order() {
+    let html = xhs_html(r#"
+        "type":"normal","title":"","desc":"雨景\n第二行",
+        "imageList":[
+            {"url":"https://p.xhscdn.com/preview","infoList":[
+                {"imageScene":"H5_DTL","url":"http://p.xhscdn.com/photo!h5_1080jpg"}]},
+            {"livePhoto":true,"stream":{"h264":[{"masterUrl":"http://v.xhscdn.com/2.mp4"}]}},
+            {"livePhoto":true,"stream":{"h265":[{"backupUrls":["//v.xhscdn.com/3.mp4"]}]}},
+            {"livePhoto":true,"url":"https://p.xhscdn.com/cover.jpg"},
+            {"url":"https://p.xhscdn.com.evil.org/fake.jpg"}
+        ]
+    "#);
+    let items = parse_media(&html, "6b19778f000000000b007a0f").unwrap();
+    assert_eq!(items.len(), 5);
+    assert!(items.iter().all(|m| m.count == 5 && m.desc == "雨景"));
+    assert_eq!(items[0].url, "https://p.xhscdn.com/photo!h5_1080jpg");
+    assert_eq!(items[0].ext.as_deref(), Some(".jpg"));
+    assert_eq!(items[1].tag, "live02");
+    assert_eq!(items[2].url, "https://v.xhscdn.com/3.mp4");
+    assert_eq!(items[3].live_index, Some(4));
+    assert!(items[3].url.is_empty() && items[4].url.is_empty());
+}
+
+#[test]
+fn xiaohongshu_batch_saves_ordered_files_and_skips_existing_downloads() {
+    struct Notes(HashMap<String, Vec<MediaItem>>);
+    impl SiteResolver for Notes {
+        fn resolve_final_url(&self, _: &str) -> Result<String, String> { panic!() }
+        fn fetch_xiaohongshu_media(&self, target: &ResolvedTarget) -> Result<Vec<MediaItem>, String> {
+            Ok(self.0[&target.id].clone())
+        }
+    }
+    let html = xhs_html(r#""type":"normal","title":"雨景","imageList":[
+        {"url":"https://p.xhscdn.com/1.jpg"},{"url":"https://p.xhscdn.com/2.jpg"},
+        {"livePhoto":true,"stream":{"h264":[{"masterUrl":"https://v.xhscdn.com/3.mp4"}]}}
+    ]"#);
+    let mut items = parse_media(&html, "6b19778f000000000b007a0f").unwrap();
+    items[0].url = spawn_range_server_typed(b"jpg1".to_vec(), "image/jpeg", "1.jpg");
+    items[1].url = spawn_range_server_typed(b"jpg2".to_vec(), "image/jpeg", "2.jpg");
+    items[2].url = spawn_range_server(b"live".to_vec());
+    let video_html = xhs_html(r#""type":"video","title":"夜景",
+        "video":{"media":{"stream":{"h264":[{"masterUrl":"https://v.xhscdn.com/video.mp4"}]}}}"#)
+        .replace("6b19778f000000000b007a0f", "6b251c440000000026013ca6");
+    let mut video = parse_media(&video_html, "6b251c440000000026013ca6").unwrap();
+    video[0].url = spawn_range_server(b"full video".to_vec());
+    let resolver = Notes(HashMap::from([
+        ("6b19778f000000000b007a0f".to_owned(), items),
+        ("6b251c440000000026013ca6".to_owned(), video),
+    ]));
+    let dir = temp_dir("xhs");
+    let opts = BatchOptions {
+        out_dir: dir.clone(), base_dir: dir.clone(), workers: 2, whole_mix: true,
+        show_browser: true, extract_subtitle: false, bgm_only: false, wechat_format: WechatFormat::Html,
+    };
+    let run = |opts: &BatchOptions| run_batch(
+        &[
+            "https://www.xiaohongshu.com/explore/6b19778f000000000b007a0f".to_owned(),
+            "https://www.xiaohongshu.com/discovery/item/6b251c440000000026013ca6".to_owned(),
+        ],
+        opts, &resolver, || -> Result<FakeSigner, String> { panic!() }, &AtomicBool::new(false), |_| {},
+    ).unwrap();
+    assert_eq!(run(&opts).ok, 4);
+    assert_eq!(fs::read(dir.join("夜景_26013ca6.mp4")).unwrap(), b"full video");
+    assert_eq!(fs::read(dir.join("雨景_0b007a0fimg01.jpg")).unwrap(), b"jpg1");
+    assert_eq!(fs::read(dir.join("雨景_0b007a0fimg02.jpg")).unwrap(), b"jpg2");
+    assert_eq!(fs::read(dir.join("雨景_0b007a0flive03.mp4")).unwrap(), b"live");
+    assert_eq!(run(&opts).skip, 4);
+    assert_eq!(run(&BatchOptions { bgm_only: true, ..opts }).fail, 2);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -316,23 +505,29 @@ fn config_store_and_task_board_behaviors() {
     let dir = temp_dir("cfg");
     let cfg_path = dir.join("config.json");
     let mut store = ConfigStore::new(cfg_path.clone());
+    assert_eq!(store.data.wechat_format, WechatFormat::Html);
     store.data.save_dir = r"E:\视频".to_owned();
     store.data.extract_subtitle = true;
+    store.data.bgm_only = true;
     store.data.whole_mix = true;
     store.data.panel_expanded = true;
+    store.data.wechat_format = WechatFormat::Both;
     store.save().unwrap();
 
     let mut again = ConfigStore::new(cfg_path.clone());
     again.load();
     assert_eq!(again.data.save_dir, r"E:\视频");
     assert!(again.data.extract_subtitle);
+    assert!(again.data.bgm_only);
     assert!(again.data.whole_mix);
     assert!(!again.data.show_browser);
     assert!(again.data.panel_expanded);
+    assert_eq!(again.data.wechat_format, WechatFormat::Both);
 
     fs::write(&cfg_path, "{bad json").unwrap();
     let mut fallback = ConfigStore::new(cfg_path);
     assert!(!fallback.load().save_dir.is_empty());
+    assert_eq!(fallback.data.wechat_format, WechatFormat::Html);
 
     let mut board = TaskBoard::new(vec!["作品链接".to_owned(), "无效链接".to_owned()]);
     board.on_event(BoardEvent::Checking { index: 0 });
@@ -408,9 +603,11 @@ fn bcut_srt_formatting_and_mixed_platform_batch() {
         whole_mix: true,
         show_browser: false,
         extract_subtitle: false,
+        bgm_only: false,
+        wechat_format: WechatFormat::Html,
     };
     let events = Mutex::new(Vec::new());
-    let resolver = FakeResolver { redirects: HashMap::new(), tweets };
+    let resolver = FakeResolver { redirects: HashMap::new(), shares: HashMap::new(), tweets };
     let summary = run_batch(
         &[
             "https://www.douyin.com/video/1111111111111111111".to_owned(),
@@ -451,8 +648,10 @@ fn twitter_only_batch_does_not_launch_douyin_signer() {
         whole_mix: true,
         show_browser: true,
         extract_subtitle: false,
+        bgm_only: false,
+        wechat_format: WechatFormat::Html,
     };
-    let resolver = FakeResolver { redirects: HashMap::new(), tweets };
+    let resolver = FakeResolver { redirects: HashMap::new(), shares: HashMap::new(), tweets };
     let summary = run_batch(
         &["https://x.com/NVIDIAAI/status/2134458337437864235?s=20".to_owned()],
         &opts,
@@ -527,6 +726,8 @@ fn live_local_subtitle_extraction() {
         whole_mix: false,
         show_browser: false,
         extract_subtitle: false,
+        bgm_only: false,
+        wechat_format: WechatFormat::Html,
     };
     let summary = run_batch(
         &[target.to_owned()],
@@ -572,6 +773,8 @@ fn live_douyin_download_and_bcut_asr() {
         whole_mix: false,
         show_browser: false,
         extract_subtitle: true,
+        bgm_only: false,
+        wechat_format: WechatFormat::Html,
     };
     let summary = run_batch(
         &inputs,
@@ -608,6 +811,8 @@ fn live_twitter_download() {
         whole_mix: false,
         show_browser: false,
         extract_subtitle: false,
+        bgm_only: false,
+        wechat_format: WechatFormat::Html,
     };
     let summary = run_batch(
         &inputs,
@@ -629,4 +834,243 @@ fn live_twitter_download() {
     assert!(expected.is_file());
     assert!(fs::metadata(&expected).unwrap().len() > 1_000_000);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_photo_unwraps_share_bgm_and_upgrades_to_api_video_and_bgm_only() {
+    let share_note = json::parse(r#"{
+        "aweme_id": "7695650611135770105",
+        "desc": "好喜欢这个bgm#黄昏",
+        "images": [{"url_list": ["https://p5.douyinpic.com/a.webp", "https://p5.douyinpic.com/a.jpeg"]}],
+        "video": {
+            "play_addr": {
+                "uri": "https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/7524740680271350578.mp3",
+                "url_list": ["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/7524740680271350578.mp3&ratio=720p&line=0"]
+            }
+        },
+        "music": {"mid": "7524740705546292014", "title": "原声"}
+    }"#).unwrap();
+    assert_eq!(pick_video_url(&share_note), None);
+    assert_eq!(
+        pick_bgm_url(&share_note).as_deref(),
+        Some("https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/7524740680271350578.mp3")
+    );
+    let share_items = iter_detail_media(&share_note);
+    assert_eq!(share_items.len(), 2);
+    assert_eq!(share_items[0].tag, "img01");
+    assert_eq!(share_items[1].tag, "bgm");
+    assert_eq!(
+        share_items[1].url,
+        "https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/7524740680271350578.mp3"
+    );
+    assert_eq!(share_items[1].ext, None);
+
+    let bgm_only_items = iter_detail_bgm(&share_note);
+    assert_eq!(bgm_only_items.len(), 1);
+    assert_eq!(bgm_only_items[0].tag, "bgm");
+
+    let live_mp4_url = spawn_range_server(b"fake-live-mp4-video".to_vec());
+    let bgm_mp3_url = spawn_range_server_typed(b"ID3\x04\x00\x00\x00\x00\x00\x00fake-mp3-audio".to_vec(), "audio/mpeg", "bgm.mp3");
+    let img_jpg_url = spawn_range_server_typed(b"\xFF\xD8\xFF\xE0fake-jpg".to_vec(), "image/jpeg", "still.jpg");
+
+    let mut shares = HashMap::new();
+    shares.insert(
+        "7695650611135770105".to_owned(),
+        json::parse(&format!(r#"{{
+            "aweme_id": "7695650611135770105",
+            "desc": "好喜欢这个bgm",
+            "images": [{{"url_list": [{}]}}],
+            "video": {{
+                "play_addr": {{
+                    "uri": {},
+                    "url_list": ["https://aweme.snssdk.com/aweme/v1/playwm/?video_id={}&ratio=720p&line=0"]
+                }}
+            }}
+        }}"#, json::quote(&img_jpg_url), json::quote(&bgm_mp3_url), bgm_mp3_url)).unwrap(),
+    );
+
+    let mut details = HashMap::new();
+    details.insert(
+        "7695650611135770105".to_owned(),
+        json::parse(&format!(r#"{{
+            "aweme_id": "7695650611135770105",
+            "desc": "好喜欢这个bgm",
+            "images": [{{
+                "url_list": [{}],
+                "live_photo_type": 1,
+                "video": {{"play_addr_h264": {{"url_list": [{}]}}}}
+            }}],
+            "music": {{"play_url": {{"url_list": [{}]}}}}
+        }}"#, json::quote(&img_jpg_url), json::quote(&live_mp4_url), json::quote(&bgm_mp3_url))).unwrap(),
+    );
+
+    let resolver = FakeResolver { redirects: HashMap::new(), shares, tweets: HashMap::new() };
+    let cancel = AtomicBool::new(false);
+
+    // 1. Default mode: upgrades share note to API detail -> downloads Live Photo MP4 + BGM MP3
+    let dir_full = temp_dir("live_full");
+    let opts_full = BatchOptions {
+        out_dir: dir_full.clone(),
+        base_dir: dir_full.clone(),
+        workers: 2,
+        whole_mix: false,
+        show_browser: false,
+        extract_subtitle: false,
+        bgm_only: false,
+        wechat_format: WechatFormat::Html,
+    };
+    let summary_full = run_batch(
+        &["https://www.douyin.com/note/7695650611135770105".to_owned()],
+        &opts_full,
+        &resolver,
+        || Ok(FakeSigner { details: details.clone(), mix_pages: HashMap::new() }),
+        &cancel,
+        |_| {},
+    ).unwrap();
+    assert_eq!(summary_full.fail, 0);
+    assert_eq!(summary_full.ok, 2);
+    assert!(dir_full.join("好喜欢这个bgm_35770105live01.mp4").is_file());
+    assert!(dir_full.join("好喜欢这个bgm_35770105bgm.mp3").is_file());
+    let _ = fs::remove_dir_all(&dir_full);
+
+    // 2. BGM-only mode: uses share BGM directly without even launching signer
+    let dir_bgm = temp_dir("live_bgm_only");
+    let opts_bgm = BatchOptions {
+        out_dir: dir_bgm.clone(),
+        base_dir: dir_bgm.clone(),
+        workers: 2,
+        whole_mix: false,
+        show_browser: false,
+        extract_subtitle: false,
+        bgm_only: true,
+        wechat_format: WechatFormat::Html,
+    };
+    let summary_bgm = run_batch(
+        &["https://www.douyin.com/note/7695650611135770105".to_owned()],
+        &opts_bgm,
+        &resolver,
+        || -> Result<FakeSigner, String> { panic!("signer must not launch when share page already has BGM") },
+        &cancel,
+        |_| {},
+    ).unwrap();
+    assert_eq!(summary_bgm.fail, 0);
+    assert_eq!(summary_bgm.ok, 1);
+    assert!(dir_bgm.join("好喜欢这个bgm_35770105bgm.mp3").is_file());
+    assert!(!dir_bgm.join("好喜欢这个bgm_35770105live01.mp4").is_file());
+    let _ = fs::remove_dir_all(&dir_bgm);
+
+    // 3. TaskBoard status formatting for live + bgm
+    let mut board = TaskBoard::new(vec!["live".to_owned()]);
+    board.on_event(BoardEvent::Resolving { index: Some(0), aweme_id: "7695650611135770105".to_owned() });
+    board.on_event(BoardEvent::FileStart {
+        name: "好喜欢这个bgm_35770105live01.mp4".to_owned(),
+        index: 1,
+        count: 2,
+        title: "好喜欢这个bgm".to_owned(),
+        live_index: Some(1),
+    });
+    board.on_event(BoardEvent::ItemDone {
+        name: "好喜欢这个bgm_35770105live01.mp4".to_owned(),
+        size: 341_246,
+        live_index: Some(1),
+    });
+    board.on_event(BoardEvent::FileStart {
+        name: "好喜欢这个bgm_35770105bgm.mp3".to_owned(),
+        index: 2,
+        count: 2,
+        title: "好喜欢这个bgm".to_owned(),
+        live_index: None,
+    });
+    assert!(board.rows[0].detail.contains("背景音乐"));
+    board.on_event(BoardEvent::ItemDone {
+        name: "好喜欢这个bgm_35770105bgm.mp3".to_owned(),
+        size: 382_580,
+        live_index: None,
+    });
+    board.on_event(BoardEvent::TargetDone);
+    assert_eq!(board.rows[0].status, Status::Done);
+    assert!(board.rows[0].detail.contains("1 段实况视频"));
+    assert!(board.rows[0].detail.contains("1 首背景音乐"));
+}
+
+#[test]
+#[ignore]
+fn live_douyin_live_photo_and_bgm_only() {
+    let link = "https://v.douyin.com/H1fvNdJhaNA/";
+    let base_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cancel = AtomicBool::new(false);
+
+    // Full download: Live Photo MP4 + BGM MP3
+    let dir_full = temp_dir("real_live_full");
+    let opts_full = BatchOptions {
+        out_dir: dir_full.clone(),
+        base_dir: base_dir.clone(),
+        workers: 4,
+        whole_mix: false,
+        show_browser: false,
+        extract_subtitle: false,
+        bgm_only: false,
+        wechat_format: WechatFormat::Html,
+    };
+    let s1 = run_batch(
+        &[link.to_owned()],
+        &opts_full,
+        &WinHttpResolver,
+        || CdpSigner::launch(&base_dir, false, &cancel),
+        &cancel,
+        |ev| {
+            if !matches!(ev, BoardEvent::Progress { .. }) {
+                eprintln!("[REAL LIVE FULL] {ev:?}");
+            }
+        },
+    ).unwrap();
+    eprintln!("[REAL LIVE FULL SUMMARY] {s1:?}");
+    assert_eq!(s1.fail, 0);
+    assert_eq!(s1.ok, 2);
+    let files_full: Vec<String> = fs::read_dir(&dir_full)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    eprintln!("[REAL LIVE FULL FILES] {files_full:?}");
+    assert!(files_full.iter().any(|f| f.ends_with("live01.mp4")));
+    assert!(files_full.iter().any(|f| f.ends_with("bgm.mp3")));
+    let _ = fs::remove_dir_all(&dir_full);
+
+    // BGM-only download: instant via share page, no CDP launch
+    let dir_bgm = temp_dir("real_live_bgm");
+    let opts_bgm = BatchOptions {
+        out_dir: dir_bgm.clone(),
+        base_dir: base_dir.clone(),
+        workers: 4,
+        whole_mix: false,
+        show_browser: false,
+        extract_subtitle: false,
+        bgm_only: true,
+        wechat_format: WechatFormat::Html,
+    };
+    let s2 = run_batch(
+        &[link.to_owned()],
+        &opts_bgm,
+        &WinHttpResolver,
+        || -> Result<CdpSigner, String> { panic!("CDP should not launch for share-page BGM-only") },
+        &cancel,
+        |ev| {
+            if !matches!(ev, BoardEvent::Progress { .. }) {
+                eprintln!("[REAL LIVE BGM] {ev:?}");
+            }
+        },
+    ).unwrap();
+    eprintln!("[REAL LIVE BGM SUMMARY] {s2:?}");
+    assert_eq!(s2.fail, 0);
+    assert_eq!(s2.ok, 1);
+    let files_bgm: Vec<String> = fs::read_dir(&dir_bgm)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    eprintln!("[REAL LIVE BGM FILES] {files_bgm:?}");
+    assert_eq!(files_bgm.len(), 1);
+    assert!(files_bgm[0].ends_with("bgm.mp3"));
+    let _ = fs::remove_dir_all(&dir_bgm);
 }

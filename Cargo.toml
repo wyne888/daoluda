@@ -3,6 +3,9 @@ name = "daoluda"
 version = "2.1.0"
 edition = "2021"
 
+[dependencies]
+base64 = "0.22.1"
+
 [lib]
 name = "daoluda"
 path = "src/lib.rs"
