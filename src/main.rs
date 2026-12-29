@@ -11,11 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use daoluda::board::ConfigStore;
+use daoluda::input::InputTracker;
 use daoluda::site::looks_like_supported_input;
 
-use ui::app::AppState;
+use ui::app::{AppState, TIMER_PASTE_FLASH, TIMER_PASTE_RECEIPT};
 use ui::canvas::GdiplusGuard;
-use ui::paint::{PaintState, COLLAPSED_CLIENT_H};
+use ui::paint::{HitId, PaintState, COLLAPSED_CLIENT_H};
 use ui::win32::*;
 
 const ID_EDIT_INPUT: usize = 101;
@@ -44,8 +45,25 @@ unsafe extern "system" fn edit_subclass(hwnd: Hwnd, msg: u32, wp: usize, lp: isi
             SendMessageW(hwnd, EM_SETSEL, 0, -1);
             return 0;
         }
+        if wp == b'V' as usize && !parent.is_null() {
+            let st_ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut AppState;
+            if !st_ptr.is_null() {
+                (*st_ptr).paste_from_edit();
+                return 0;
+            }
+        }
         if wp == VK_RETURN && !parent.is_null() {
             PostMessageW(parent, WM_COMMAND, ID_CMD_START, 0);
+            return 0;
+        }
+    }
+    if msg == WM_CHAR && wp == 0x16 {
+        return 0;
+    }
+    if msg == WM_PASTE && !parent.is_null() {
+        let st_ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut AppState;
+        if !st_ptr.is_null() {
+            (*st_ptr).paste_from_edit();
             return 0;
         }
     }
@@ -95,9 +113,22 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -
             0
         }
         WM_CTLCOLOREDIT => {
-            SetBkColor(wp as Hdc, rgb(255, 255, 255));
-            SetTextColor(wp as Hdc, rgb(15, 23, 42));
-            st.brush_edit as isize
+            if st.input_is_previous_run() {
+                SetBkColor(wp as Hdc, rgb(248, 250, 252));
+                SetTextColor(wp as Hdc, rgb(100, 116, 139));
+                st.brush_edit_muted as isize
+            } else {
+                SetBkColor(wp as Hdc, rgb(255, 255, 255));
+                SetTextColor(wp as Hdc, rgb(15, 23, 42));
+                st.brush_edit as isize
+            }
+        }
+        WM_KEYDOWN => {
+            if wp == b'V' as usize && (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0 && !st.busy {
+                st.on_hit(HitId::BtnPaste);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_SETCURSOR => {
             if (lp & 0xFFFF) == 1 && st.hovered.is_some() {
@@ -157,10 +188,15 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -
                 bgm_only: st.store.data.bgm_only,
                 whole_mix: st.store.data.whole_mix, show_browser: st.store.data.show_browser,
                 wechat_format: st.store.data.wechat_format,
-                show_wechat_format: st.has_wechat_input(),
+                xiaohongshu_mode: st.store.data.xiaohongshu_mode,
+                detected: st.detected_platforms(),
                 panel_expanded: st.store.data.panel_expanded, busy: st.busy,
                 cancelling: st.cancel.load(Ordering::Relaxed), has_input: st.has_input(),
-                edit_focused: st.edit_focused, hovered: st.hovered, pressed: st.pressed,
+                edit_focused: st.edit_focused,
+                previous_run_input: st.input_is_previous_run(),
+                paste_flash: st.paste_flash,
+                paste_receipt: st.paste_receipt,
+                hovered: st.hovered, pressed: st.pressed,
                 notice: &st.notice, notice_is_err: st.notice_is_err, scroll_y: st.scroll_y,
                 board: st.board.as_ref(),
             }.render(hdc);
@@ -182,13 +218,26 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -
             st.on_drop_files(files);
             0
         }
-        WM_TIMER => { st.update_live_summary(); st.redraw(); 0 }
+        WM_TIMER => {
+            if wp == TIMER_PASTE_FLASH {
+                st.clear_paste_flash();
+            } else if wp == TIMER_PASTE_RECEIPT {
+                st.clear_paste_receipt();
+            } else {
+                st.update_live_summary();
+                st.redraw();
+            }
+            0
+        }
         WM_APP_EVENT => { st.drain_events(); 0 }
         WM_COMMAND => {
             if (wp & 0xFFFF) == ID_CMD_START {
                 st.toggle_download();
             } else if (wp & 0xFFFF) == ID_EDIT_INPUT && ((wp >> 16) & 0xFFFF) == 0x0300 {
-                st.redraw();
+                if !st.setting_input {
+                    st.on_user_edit();
+                }
+                st.layout();
             }
             0
         }
@@ -257,6 +306,7 @@ fn main() {
 
         let font_ui = create_font(sc(14), false);
         let brush_edit = CreateSolidBrush(rgb(255, 255, 255));
+        let brush_edit_muted = CreateSolidBrush(rgb(248, 250, 252));
         let c_edit = wide("EDIT");
         let empty = wide("");
         let edit_input = CreateWindowExW(
@@ -268,19 +318,21 @@ fn main() {
         SetWindowLongPtrW(edit_input, GWLP_USERDATA, hwnd as isize);
         ORIG_EDIT_PROC = SetWindowLongPtrW(edit_input, GWLP_WNDPROC, edit_subclass as *const () as usize as isize) as usize;
 
-        let state = Box::new(AppState {
-            hwnd, base_dir, store, dpi, font_ui, brush_edit, edit_input,
+        let mut state = Box::new(AppState {
+            hwnd, base_dir, store, dpi, font_ui, brush_edit, brush_edit_muted, edit_input,
+            last_edit_rect: Rect::default(),
             events: Arc::new(Mutex::new(VecDeque::new())),
             cancel: Arc::new(AtomicBool::new(false)),
             board: None, busy: false, closing: false, edit_focused: false,
+            setting_input: false, input_tracker: InputTracker::new(),
+            paste_flash: None, paste_receipt: None,
             tracking_mouse: false, hovered: None, pressed: None, started: None,
             notice: String::new(), notice_is_err: false, scroll_y: 0,
         });
 
         let clip = read_clipboard(hwnd);
         if looks_like_supported_input(&clip) {
-            state.set_input_text(clip.trim());
-            SendMessageW(edit_input, EM_SETSEL, 0, -1);
+            state.apply_startup_clipboard(clip.trim());
         }
 
         let state_ptr = Box::into_raw(state);

@@ -72,6 +72,13 @@ pub trait SiteResolver {
     fn fetch_xiaohongshu_media(&self, _target: &ResolvedTarget) -> Result<Vec<MediaItem>, String> {
         Err("未提供小红书笔记解析器".to_owned())
     }
+
+    fn fetch_xiaohongshu_note(&self, target: &ResolvedTarget) -> Result<xiaohongshu::NoteContent, String> {
+        Ok(xiaohongshu::NoteContent {
+            items: self.fetch_xiaohongshu_media(target)?,
+            text: None,
+        })
+    }
 }
 
 pub struct WinHttpResolver;
@@ -99,6 +106,10 @@ impl SiteResolver for WinHttpResolver {
 
     fn fetch_xiaohongshu_media(&self, target: &ResolvedTarget) -> Result<Vec<MediaItem>, String> {
         xiaohongshu::fetch_media(target)
+    }
+
+    fn fetch_xiaohongshu_note(&self, target: &ResolvedTarget) -> Result<xiaohongshu::NoteContent, String> {
+        xiaohongshu::fetch_note(target)
     }
 }
 
@@ -142,8 +153,49 @@ fn is_existing_local_media(text: &str) -> bool {
     !cleaned.is_empty() && Path::new(cleaned).is_file() && is_supported_media_ext(Path::new(cleaned))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DetectedPlatforms {
+    pub douyin: bool,
+    pub wechat: bool,
+    pub xiaohongshu: bool,
+    pub twitter: bool,
+    pub local_media: bool,
+}
+
+impl DetectedPlatforms {
+    pub const fn any(self) -> bool {
+        self.douyin || self.wechat || self.xiaohongshu || self.twitter || self.local_media
+    }
+
+    pub const fn only_local_media(self) -> bool {
+        self.local_media && !self.douyin && !self.wechat && !self.xiaohongshu && !self.twitter
+    }
+}
+
+pub fn detect_input_platforms(text: &str) -> DetectedPlatforms {
+    let mut out = DetectedPlatforms::default();
+    for item in download_inputs(text) {
+        if wechat::is_article_host(&item) {
+            out.wechat = true;
+        } else if xiaohongshu::is_xiaohongshu_url(&item) {
+            out.xiaohongshu = true;
+        } else if douyin::is_douyin_url(&item) {
+            out.douyin = true;
+        } else if twitter::is_twitter_url(&item) {
+            out.twitter = true;
+        } else if looks_like_local_path(&item) {
+            out.local_media = true;
+        } else if crate::douyin_article::looks_like_douyin_command(&item)
+            || ((6..=20).contains(&item.len()) && item.bytes().all(|b| b.is_ascii_digit()))
+        {
+            out.douyin = true;
+        }
+    }
+    out
+}
+
 pub fn has_wechat_input(text: &str) -> bool {
-    extract_links(text).iter().any(|url| wechat::is_article_host(url))
+    detect_input_platforms(text).wechat
 }
 
 pub fn looks_like_supported_input(text: &str) -> bool {
@@ -200,6 +252,8 @@ pub fn download_inputs(text: &str) -> Vec<String> {
         if (6..=20).contains(&cleaned.len()) && cleaned.bytes().all(|b| b.is_ascii_digit()) {
             items.push(cleaned.to_owned());
         } else if looks_like_local_path(cleaned) {
+            items.push(cleaned.to_owned());
+        } else if crate::douyin_article::looks_like_douyin_command(cleaned) {
             items.push(cleaned.to_owned());
         }
     }
@@ -258,6 +312,18 @@ pub fn resolve_target<R: SiteResolver>(text: &str, resolver: &R) -> Result<Resol
                     "找不到该本地文件，请确认文件路径是否存在。".to_owned(),
                 ));
             }
+        }
+        if let Some(title) = crate::douyin_article::extract_command_title(text) {
+            return Ok(ResolveOutcome::Found(ResolvedTarget {
+                platform: Platform::Douyin,
+                id: format!("{}{title}", crate::douyin_article::SEARCH_TARGET_PREFIX),
+                canonical_url: None,
+            }));
+        }
+        if crate::douyin_article::looks_like_douyin_command(text) {
+            return Ok(ResolveOutcome::Unsupported(
+                "未在抖音口令中识别到文章标题，请粘贴完整的分享口令。".to_owned(),
+            ));
         }
         if let Some(id) = douyin::extract_bare_id(text) {
             return Ok(ResolveOutcome::Found(ResolvedTarget {

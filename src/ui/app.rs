@@ -8,14 +8,18 @@ use std::time::Instant;
 
 use daoluda::board::{BoardEvent, ConfigStore, Status, TaskBoard};
 use daoluda::cdp::CdpSigner;
-use daoluda::site::{download_inputs, has_wechat_input, WinHttpResolver};
+use daoluda::input::{InputTracker, PasteFlash, PasteReceipt, PasteSource};
+use daoluda::site::{detect_input_platforms, download_inputs, DetectedPlatforms, WinHttpResolver};
 use daoluda::pipeline::{run_batch, BatchOptions};
 use daoluda::wechat::WechatFormat;
+use daoluda::xiaohongshu::XiaohongshuMode;
 
 use super::paint::{HitId, UiLayout, COLLAPSED_CLIENT_H, EXPANDED_CLIENT_H};
 use super::win32::*;
 
 pub const TIMER_TICK: usize = 1;
+pub const TIMER_PASTE_FLASH: usize = 2;
+pub const TIMER_PASTE_RECEIPT: usize = 3;
 
 pub struct AppState {
     pub hwnd: Hwnd,
@@ -24,13 +28,19 @@ pub struct AppState {
     pub dpi: i32,
     pub font_ui: Hfont,
     pub brush_edit: Hbrush,
+    pub brush_edit_muted: Hbrush,
     pub edit_input: Hwnd,
+    pub last_edit_rect: Rect,
     pub events: Arc<Mutex<VecDeque<BoardEvent>>>,
     pub cancel: Arc<AtomicBool>,
     pub board: Option<TaskBoard>,
     pub busy: bool,
     pub closing: bool,
     pub edit_focused: bool,
+    pub setting_input: bool,
+    pub input_tracker: InputTracker,
+    pub paste_flash: Option<PasteFlash>,
+    pub paste_receipt: Option<PasteReceipt>,
     pub tracking_mouse: bool,
     pub hovered: Option<HitId>,
     pub pressed: Option<HitId>,
@@ -45,6 +55,7 @@ impl Drop for AppState {
         unsafe {
             DeleteObject(self.font_ui);
             DeleteObject(self.brush_edit);
+            DeleteObject(self.brush_edit_muted);
         }
     }
 }
@@ -68,13 +79,8 @@ impl AppState {
         unsafe { GetWindowTextLengthW(self.edit_input) > 0 }
     }
 
-    pub fn has_wechat_input(&self) -> bool {
-        has_wechat_input(&self.get_input_text())
-    }
-
-    pub fn set_input_text(&self, text: &str) {
-        let w = wide(text);
-        unsafe { SetWindowTextW(self.edit_input, w.as_ptr()); }
+    pub fn detected_platforms(&self) -> DetectedPlatforms {
+        detect_input_platforms(&self.get_input_text())
     }
 
     pub fn current_layout(&self) -> UiLayout {
@@ -87,17 +93,36 @@ impl AppState {
             self.store.data.panel_expanded,
             self.busy,
             self.has_input(),
-            self.has_wechat_input(),
+            self.detected_platforms(),
         )
     }
 
-    pub fn layout(&self) {
+    pub fn layout(&mut self) {
         let lo = self.current_layout();
         let er = lo.edit_rect;
-        unsafe {
-            MoveWindow(self.edit_input, er.left, er.top, (er.right - er.left).max(40), (er.bottom - er.top).max(24), 1);
-            InvalidateRect(self.hwnd, ptr::null(), 0);
+        if er.left != self.last_edit_rect.left
+            || er.top != self.last_edit_rect.top
+            || er.right != self.last_edit_rect.right
+            || er.bottom != self.last_edit_rect.bottom
+        {
+            self.last_edit_rect = er;
+            unsafe {
+                MoveWindow(
+                    self.edit_input,
+                    er.left,
+                    er.top,
+                    (er.right - er.left).max(40),
+                    (er.bottom - er.top).max(24),
+                    1,
+                );
+            }
         }
+        if let Some(hov) = self.hovered {
+            if !lo.has_hit(hov) {
+                self.hovered = None;
+            }
+        }
+        self.redraw();
     }
 
     pub fn apply_panel_height(&self) {
@@ -130,7 +155,8 @@ impl AppState {
             self.redraw();
             return;
         }
-        let inputs = download_inputs(&self.get_input_text());
+        let raw_text = self.get_input_text();
+        let inputs = download_inputs(&raw_text);
         if inputs.is_empty() {
             self.notice = "请先粘贴公众号文章、抖音、小红书或 X 链接，或选择本地音视频。".to_owned();
             self.notice_is_err = true;
@@ -138,6 +164,8 @@ impl AppState {
             self.redraw();
             return;
         }
+        self.input_tracker.on_run_started(&raw_text);
+        self.repaint_edit();
         self.start_batch(inputs);
     }
 
@@ -145,6 +173,8 @@ impl AppState {
         if self.busy || inputs.is_empty() {
             return;
         }
+        self.clear_paste_flash();
+        self.clear_paste_receipt();
         let _ = self.store.save();
         self.cancel.store(false, Ordering::Relaxed);
         self.board = Some(TaskBoard::new(inputs.clone()));
@@ -163,6 +193,7 @@ impl AppState {
             extract_subtitle: self.store.data.extract_subtitle,
             bgm_only: self.store.data.bgm_only,
             wechat_format: self.store.data.wechat_format,
+            xiaohongshu_mode: self.store.data.xiaohongshu_mode,
         };
         let events = Arc::clone(&self.events);
         let cancel = Arc::clone(&self.cancel);
@@ -217,6 +248,9 @@ impl AppState {
                             self.notice_is_err = board.rows.iter().any(|r| r.status == Status::Failed);
                         }
                     }
+                    let cur = self.get_input_text();
+                    self.input_tracker.on_run_finished(&cur);
+                    self.repaint_edit();
                     if self.closing {
                         unsafe { DestroyWindow(self.hwnd); }
                         return;
@@ -262,13 +296,18 @@ impl AppState {
 
     pub fn on_hit(&mut self, id: HitId) {
         match id {
-            HitId::ChkSub => {
-                self.store.data.extract_subtitle = !self.store.data.extract_subtitle;
+            HitId::ModeDouyinVideo => {
+                self.store.data.bgm_only = false;
                 let _ = self.store.save();
                 self.redraw();
             }
-            HitId::ChkBgm => {
-                self.store.data.bgm_only = !self.store.data.bgm_only;
+            HitId::ModeDouyinBgm => {
+                self.store.data.bgm_only = true;
+                let _ = self.store.save();
+                self.redraw();
+            }
+            HitId::ChkSub => {
+                self.store.data.extract_subtitle = !self.store.data.extract_subtitle;
                 let _ = self.store.save();
                 self.redraw();
             }
@@ -282,9 +321,25 @@ impl AppState {
                 let _ = self.store.save();
                 self.redraw();
             }
+            HitId::ModeXhsMedia => {
+                self.store.data.xiaohongshu_mode = XiaohongshuMode::Media;
+                let _ = self.store.save();
+                self.redraw();
+            }
+            HitId::ModeXhsText => {
+                self.store.data.xiaohongshu_mode = XiaohongshuMode::TextOnly;
+                let _ = self.store.save();
+                self.redraw();
+            }
+            HitId::ModeXhsBoth => {
+                self.store.data.xiaohongshu_mode = XiaohongshuMode::Both;
+                let _ = self.store.save();
+                self.redraw();
+            }
             HitId::BtnLocalSub => {
                 let files = pick_media_files(self.hwnd, &self.store.data.save_dir);
                 if !files.is_empty() {
+                    self.input_tracker.on_external_run_started();
                     self.start_batch(files);
                 }
             }
@@ -304,23 +359,18 @@ impl AppState {
                 self.redraw();
             }
             HitId::BtnClear => {
-                self.set_input_text("");
+                self.set_input_text_undoable("", false);
+                self.input_tracker.on_cleared();
+                self.clear_paste_flash();
+                self.clear_paste_receipt();
+                self.notice.clear();
+                self.notice_is_err = false;
+                self.repaint_edit();
                 unsafe { SetFocus(self.edit_input); }
-                self.redraw();
+                self.layout();
             }
             HitId::BtnPaste => {
-                let clip = read_clipboard(self.hwnd).trim().to_owned();
-                if clip.is_empty() {
-                    self.notice = "剪贴板里没有文字，请先复制作品链接。".to_owned();
-                    self.notice_is_err = true;
-                } else {
-                    let cur = self.get_input_text();
-                    let next = if cur.trim().is_empty() { clip } else { format!("{cur}\r\n{clip}") };
-                    self.set_input_text(&next);
-                    self.notice.clear();
-                }
-                unsafe { SetFocus(self.edit_input); }
-                self.redraw();
+                self.paste_from_clipboard(PasteSource::Button);
             }
             HitId::BtnDir => {
                 if let Some(dir) = pick_folder(self.hwnd) {
@@ -343,20 +393,6 @@ impl AppState {
                 self.redraw();
             }
         }
-    }
-
-    pub fn on_drop_files(&mut self, files: Vec<String>) {
-        if self.busy || files.is_empty() {
-            return;
-        }
-        let joined = files.join("\r\n");
-        let cur = self.get_input_text();
-        let next = if cur.trim().is_empty() { joined } else { format!("{cur}\r\n{joined}") };
-        self.set_input_text(&next);
-        self.notice = format!("已添加 {} 个本地文件，点击「开始下载」即可提取字幕。", files.len());
-        self.notice_is_err = false;
-        unsafe { SetFocus(self.edit_input); }
-        self.redraw();
     }
 
     pub fn redraw(&self) {

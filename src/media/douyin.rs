@@ -11,6 +11,7 @@ pub use crate::site::{
 pub const HOME: &str = "https://www.douyin.com/";
 pub const DETAIL_API: &str = "https://www.douyin.com/aweme/v1/web/aweme/detail/";
 pub const MIX_API: &str = "https://www.douyin.com/aweme/v1/web/mix/aweme/";
+pub const SEARCH_API: &str = "https://www.douyin.com/aweme/v1/web/general/search/single/";
 
 pub trait DouyinSigner {
     fn get_json(
@@ -19,6 +20,10 @@ pub trait DouyinSigner {
         params: &[(&str, String)],
         cancelled: &AtomicBool,
     ) -> Result<JsonVal, String>;
+
+    fn reopen_visible(&mut self, _cancelled: &AtomicBool) -> Result<(), String> {
+        Err("抖音纯口令需要登录搜索，请勾选「显示浏览器」扫码登录抖音后重试。".to_owned())
+    }
 }
 
 pub fn parse_router_data_detail(html: &str) -> Option<JsonVal> {
@@ -61,7 +66,9 @@ pub fn base_params() -> Vec<(&'static str, String)> {
 
 pub fn looks_like_douyin(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("douyin.com") || lower.contains("iesdouyin.com")
+    lower.contains("douyin.com")
+        || lower.contains("iesdouyin.com")
+        || crate::douyin_article::looks_like_douyin_command(text)
 }
 
 pub fn is_douyin_url(url: &str) -> bool {
@@ -76,7 +83,15 @@ pub fn is_douyin_url(url: &str) -> bool {
 }
 
 fn extract_id_from_url(url: &str) -> Option<String> {
-    for pfx in ["/share/video/", "/share/note/", "/share/slides/", "/video/", "/note/"] {
+    for pfx in [
+        "/share/video/",
+        "/share/note/",
+        "/share/slides/",
+        "/share/article/",
+        "/video/",
+        "/note/",
+        "/article/",
+    ] {
         if let Some(idx) = url.find(pfx) {
             let digits: String = url[idx + pfx.len()..]
                 .bytes()
@@ -450,4 +465,47 @@ pub fn collect_mix_ids<S: DouyinSigner, F: FnMut(&str, u64)>(
 
 pub fn safe_name(text: &str, aweme_id: &str, tag: &str, ext: &str, index: usize) -> String {
     crate::site::safe_name_for(text, aweme_id, tag, ext, index, Platform::Douyin.default_stem())
+}
+
+pub fn search_article_id<S: DouyinSigner, F: Fn(String)>(
+    signer: &mut S,
+    query_title: &str,
+    cancelled: &AtomicBool,
+    on_status: F,
+) -> Result<String, String> {
+    let make_params = || {
+        let mut p = base_params();
+        p.push(("keyword", query_title.to_owned()));
+        p.push(("search_channel", "aweme_general".to_owned()));
+        p.push(("count", "10".to_owned()));
+        p.push(("offset", "0".to_owned()));
+        p.push(("enable_history", "1".to_owned()));
+        p.push(("search_source", "normal_search".to_owned()));
+        p.push(("query_correct_type", "1".to_owned()));
+        p.push(("is_filter_search", "0".to_owned()));
+        p
+    };
+    on_status(format!("正在抖音中检索文章「{}」", query_title.chars().take(24).collect::<String>()));
+    let mut res = signer.get_json(SEARCH_API, &make_params(), cancelled)?;
+    if res.get("status_code").and_then(JsonVal::as_u64) == Some(2483) {
+        signer.reopen_visible(cancelled)?;
+        on_status("请在弹出的浏览器中扫码登录抖音（登录完成后将自动继续）".to_owned());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("cancelled".to_owned());
+            }
+            if std::time::Instant::now() > deadline {
+                return Err("等待抖音扫码登录超时，请重新点击下载并完成登录。".to_owned());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            res = signer.get_json(SEARCH_API, &make_params(), cancelled)?;
+            if res.get("status_code").and_then(JsonVal::as_u64) != Some(2483) {
+                break;
+            }
+        }
+    }
+    crate::douyin_article::pick_best_search_match(&res, query_title).ok_or_else(|| {
+        "未在抖音中检索到对应文章，请确认文章未被删除或尝试复制完整文章链接。".to_owned()
+    })
 }

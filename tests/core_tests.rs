@@ -12,20 +12,26 @@ use daoluda::audio::demux_mp4_to_adts_aac;
 use daoluda::bcut::{format_srt, format_srt_timestamp, parse_bcut_result_json};
 use daoluda::board::{BoardEvent, ConfigStore, Status, TaskBoard};
 use daoluda::cdp::CdpSigner;
+use daoluda::input::{InputTracker, PasteAction, PasteFlash, PasteReceipt, PasteSource};
 use daoluda::douyin::{
     iter_detail_bgm, iter_detail_media, looks_like_douyin, parse_router_data_detail, pick_bgm_url,
     pick_video_url, safe_name, DouyinSigner,
+};
+use daoluda::douyin_article::{
+    extract_command_title, parse_article, pick_best_search_match, render_article_html,
+    SEARCH_TARGET_PREFIX,
 };
 use daoluda::download::download_file;
 use daoluda::json::{self, JsonVal};
 use daoluda::pipeline::{run_batch, BatchOptions};
 use daoluda::site::{
-    download_inputs, extract_links, has_wechat_input, looks_like_supported_input, resolve_target,
-    MediaItem, Platform, ResolveOutcome, ResolvedTarget, SiteResolver, WinHttpResolver,
+    detect_input_platforms, download_inputs, extract_links, has_wechat_input,
+    looks_like_supported_input, resolve_target, DetectedPlatforms, MediaItem, Platform,
+    ResolveOutcome, ResolvedTarget, SiteResolver, WinHttpResolver,
 };
 use daoluda::twitter::{extract_tweet_id, is_twitter_url, iter_tweet_media};
 use daoluda::wechat::WechatFormat;
-use daoluda::xiaohongshu::parse_media;
+use daoluda::xiaohongshu::{parse_media, parse_note, NoteContent, XiaohongshuMode};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -364,7 +370,8 @@ fn xiaohongshu_batch_saves_ordered_files_and_skips_existing_downloads() {
     let dir = temp_dir("xhs");
     let opts = BatchOptions {
         out_dir: dir.clone(), base_dir: dir.clone(), workers: 2, whole_mix: true,
-        show_browser: true, extract_subtitle: false, bgm_only: false, wechat_format: WechatFormat::Html,
+        show_browser: true, extract_subtitle: false, bgm_only: false,
+        wechat_format: WechatFormat::Html, xiaohongshu_mode: XiaohongshuMode::Media,
     };
     let run = |opts: &BatchOptions| run_batch(
         &[
@@ -379,8 +386,42 @@ fn xiaohongshu_batch_saves_ordered_files_and_skips_existing_downloads() {
     assert_eq!(fs::read(dir.join("雨景_0b007a0fimg02.jpg")).unwrap(), b"jpg2");
     assert_eq!(fs::read(dir.join("雨景_0b007a0flive03.mp4")).unwrap(), b"live");
     assert_eq!(run(&opts).skip, 4);
-    assert_eq!(run(&BatchOptions { bgm_only: true, ..opts }).fail, 2);
+    let bgm_run = run(&BatchOptions { bgm_only: true, ..opts });
+    assert_eq!(bgm_run.fail, 0);
+    assert_eq!(bgm_run.skip, 4);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn detect_input_platforms_identifies_single_and_mixed_inputs() {
+    assert_eq!(detect_input_platforms(""), DetectedPlatforms::default());
+    assert_eq!(detect_input_platforms("随便打点文字"), DetectedPlatforms::default());
+
+    let dy = detect_input_platforms("6.69 复制打开抖音 https://v.douyin.com/H1fvNdJhaNA/");
+    assert!(dy.douyin && !dy.wechat && !dy.xiaohongshu && !dy.twitter && !dy.local_media);
+
+    let dy_id = detect_input_platforms("7695650611135770105");
+    assert!(dy_id.douyin && !dy_id.wechat);
+
+    let wx = detect_input_platforms("https://mp.weixin.qq.com/s/nY-VJTISVxJn5fyXiuXWVg");
+    assert!(wx.wechat && !wx.douyin && !wx.xiaohongshu && !wx.twitter);
+
+    let fake_wx = detect_input_platforms("https://mp.weixin.qq.com.example.com/s/article");
+    assert!(!fake_wx.any());
+
+    let xhs = detect_input_platforms("http://xhslink.com/a/abc");
+    assert!(xhs.xiaohongshu && !xhs.douyin && !xhs.wechat);
+
+    let tw = detect_input_platforms("https://x.com/NVIDIAAI/status/2134458337437864235?s=20");
+    assert!(tw.twitter && !tw.douyin && !tw.wechat);
+
+    let local = detect_input_platforms(r#""D:\下载\demo.mp4""#);
+    assert!(local.only_local_media());
+
+    let mixed = detect_input_platforms(
+        "https://v.douyin.com/H1fvNdJhaNA/\nhttps://mp.weixin.qq.com/s/nY-VJTISVxJn5fyXiuXWVg",
+    );
+    assert!(mixed.douyin && mixed.wechat && !mixed.only_local_media());
 }
 
 #[test]
@@ -512,6 +553,7 @@ fn config_store_and_task_board_behaviors() {
     store.data.whole_mix = true;
     store.data.panel_expanded = true;
     store.data.wechat_format = WechatFormat::Both;
+    store.data.xiaohongshu_mode = XiaohongshuMode::TextOnly;
     store.save().unwrap();
 
     let mut again = ConfigStore::new(cfg_path.clone());
@@ -523,11 +565,13 @@ fn config_store_and_task_board_behaviors() {
     assert!(!again.data.show_browser);
     assert!(again.data.panel_expanded);
     assert_eq!(again.data.wechat_format, WechatFormat::Both);
+    assert_eq!(again.data.xiaohongshu_mode, XiaohongshuMode::TextOnly);
 
     fs::write(&cfg_path, "{bad json").unwrap();
     let mut fallback = ConfigStore::new(cfg_path);
     assert!(!fallback.load().save_dir.is_empty());
     assert_eq!(fallback.data.wechat_format, WechatFormat::Html);
+    assert_eq!(fallback.data.xiaohongshu_mode, XiaohongshuMode::Media);
 
     let mut board = TaskBoard::new(vec!["作品链接".to_owned(), "无效链接".to_owned()]);
     board.on_event(BoardEvent::Checking { index: 0 });
@@ -605,6 +649,7 @@ fn bcut_srt_formatting_and_mixed_platform_batch() {
         extract_subtitle: false,
         bgm_only: false,
         wechat_format: WechatFormat::Html,
+        xiaohongshu_mode: XiaohongshuMode::Media,
     };
     let events = Mutex::new(Vec::new());
     let resolver = FakeResolver { redirects: HashMap::new(), shares: HashMap::new(), tweets };
@@ -650,6 +695,7 @@ fn twitter_only_batch_does_not_launch_douyin_signer() {
         extract_subtitle: false,
         bgm_only: false,
         wechat_format: WechatFormat::Html,
+        xiaohongshu_mode: XiaohongshuMode::Media,
     };
     let resolver = FakeResolver { redirects: HashMap::new(), shares: HashMap::new(), tweets };
     let summary = run_batch(
@@ -728,6 +774,7 @@ fn live_local_subtitle_extraction() {
         extract_subtitle: false,
         bgm_only: false,
         wechat_format: WechatFormat::Html,
+        xiaohongshu_mode: XiaohongshuMode::Media,
     };
     let summary = run_batch(
         &[target.to_owned()],
@@ -775,6 +822,7 @@ fn live_douyin_download_and_bcut_asr() {
         extract_subtitle: true,
         bgm_only: false,
         wechat_format: WechatFormat::Html,
+        xiaohongshu_mode: XiaohongshuMode::Media,
     };
     let summary = run_batch(
         &inputs,
@@ -813,6 +861,7 @@ fn live_twitter_download() {
         extract_subtitle: false,
         bgm_only: false,
         wechat_format: WechatFormat::Html,
+        xiaohongshu_mode: XiaohongshuMode::Media,
     };
     let summary = run_batch(
         &inputs,
@@ -918,6 +967,7 @@ fn live_photo_unwraps_share_bgm_and_upgrades_to_api_video_and_bgm_only() {
         extract_subtitle: false,
         bgm_only: false,
         wechat_format: WechatFormat::Html,
+        xiaohongshu_mode: XiaohongshuMode::Media,
     };
     let summary_full = run_batch(
         &["https://www.douyin.com/note/7695650611135770105".to_owned()],
@@ -944,6 +994,7 @@ fn live_photo_unwraps_share_bgm_and_upgrades_to_api_video_and_bgm_only() {
         extract_subtitle: false,
         bgm_only: true,
         wechat_format: WechatFormat::Html,
+        xiaohongshu_mode: XiaohongshuMode::Media,
     };
     let summary_bgm = run_batch(
         &["https://www.douyin.com/note/7695650611135770105".to_owned()],
@@ -1011,6 +1062,7 @@ fn live_douyin_live_photo_and_bgm_only() {
         extract_subtitle: false,
         bgm_only: false,
         wechat_format: WechatFormat::Html,
+        xiaohongshu_mode: XiaohongshuMode::Media,
     };
     let s1 = run_batch(
         &[link.to_owned()],
@@ -1048,6 +1100,7 @@ fn live_douyin_live_photo_and_bgm_only() {
         extract_subtitle: false,
         bgm_only: true,
         wechat_format: WechatFormat::Html,
+        xiaohongshu_mode: XiaohongshuMode::Media,
     };
     let s2 = run_batch(
         &[link.to_owned()],
@@ -1073,4 +1126,276 @@ fn live_douyin_live_photo_and_bgm_only() {
     assert_eq!(files_bgm.len(), 1);
     assert!(files_bgm[0].ends_with("bgm.mp3"));
     let _ = fs::remove_dir_all(&dir_bgm);
+}
+
+#[test]
+fn xiaohongshu_text_extraction_supports_text_only_and_both_modes() {
+    let html = xhs_html(r#"
+        "type":"normal",
+        "title":"秋日京都散步清单",
+        "desc":"第一段正文\n#京都旅行[话题]# 一定要早起去清水寺",
+        "user":{"nickname":"旅行记录官"},
+        "time":1700000000000,
+        "ipLocation":"日本",
+        "tagList":[{"name":"京都旅行"},{"name":"赏枫"}],
+        "imageList":[{"url":"https://p.xhscdn.com/1.jpg"}]
+    "#);
+    let url = "https://www.xiaohongshu.com/discovery/item/6b19778f000000000b007a0f";
+    let mut note = parse_note(&html, "6b19778f000000000b007a0f", Some(url)).unwrap();
+    let txt = note.text.as_ref().unwrap().format_txt();
+    assert!(txt.contains("标题：秋日京都散步清单"));
+    assert!(txt.contains("作者：旅行记录官（日本）"));
+    assert!(txt.contains("时间：2023-11-15 06:13"));
+    assert!(txt.contains("链接：https://www.xiaohongshu.com/discovery/item/6b19778f000000000b007a0f"));
+    assert!(txt.contains("#京都旅行 一定要早起去清水寺"));
+    assert!(!txt.contains("[话题]#"));
+    assert!(txt.contains("话题：#赏枫"));
+
+    let img_url = spawn_range_server_typed(b"\xFF\xD8\xFF\xE0jpg".to_vec(), "image/jpeg", "1.jpg");
+    note.items[0].url = img_url;
+
+    struct NoteResolver(NoteContent);
+    impl SiteResolver for NoteResolver {
+        fn resolve_final_url(&self, _: &str) -> Result<String, String> { panic!() }
+        fn fetch_xiaohongshu_note(&self, _: &ResolvedTarget) -> Result<NoteContent, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let resolver = NoteResolver(note);
+    let cancel = AtomicBool::new(false);
+
+    // 1. TextOnly: saves only .txt, skips image download
+    let dir_txt = temp_dir("xhs_text_only");
+    let opts_txt = BatchOptions {
+        out_dir: dir_txt.clone(),
+        base_dir: dir_txt.clone(),
+        workers: 2,
+        whole_mix: false,
+        show_browser: false,
+        extract_subtitle: false,
+        bgm_only: false,
+        wechat_format: WechatFormat::Html,
+        xiaohongshu_mode: XiaohongshuMode::TextOnly,
+    };
+    let s1 = run_batch(&[url.to_owned()], &opts_txt, &resolver, || -> Result<FakeSigner, String> { panic!() }, &cancel, |_| {}).unwrap();
+    assert_eq!(s1.fail, 0);
+    assert_eq!(s1.ok, 1);
+    let txt_path = dir_txt.join("秋日京都散步清单_0b007a0f.txt");
+    assert!(txt_path.is_file());
+    assert!(!dir_txt.join("秋日京都散步清单_0b007a0fimg01.jpg").exists());
+    assert_eq!(fs::read_to_string(&txt_path).unwrap(), txt);
+    // Re-running skips identical .txt
+    let s1_again = run_batch(&[url.to_owned()], &opts_txt, &resolver, || -> Result<FakeSigner, String> { panic!() }, &cancel, |_| {}).unwrap();
+    assert_eq!(s1_again.skip, 1);
+    assert_eq!(s1_again.ok, 0);
+    let _ = fs::remove_dir_all(&dir_txt);
+
+    // 2. Both: saves both .txt and image
+    let dir_both = temp_dir("xhs_both");
+    let opts_both = BatchOptions {
+        out_dir: dir_both.clone(),
+        base_dir: dir_both.clone(),
+        xiaohongshu_mode: XiaohongshuMode::Both,
+        ..opts_txt
+    };
+    let s2 = run_batch(&[url.to_owned()], &opts_both, &resolver, || -> Result<FakeSigner, String> { panic!() }, &cancel, |_| {}).unwrap();
+    assert_eq!(s2.fail, 0);
+    assert_eq!(s2.ok, 2);
+    assert!(dir_both.join("秋日京都散步清单_0b007a0f.txt").is_file());
+    assert!(dir_both.join("秋日京都散步清单_0b007a0fimg01.jpg").is_file());
+    let _ = fs::remove_dir_all(&dir_both);
+}
+
+#[test]
+fn douyin_article_command_resolution_search_and_offline_html_export() {
+    let cmd = "7- 06/12 o@q.re :9pm 【我们究竟需不需要万圣节？兼谈我们:/ 的节日主权】长按复制打开抖音，即可阅读文章 ※※GVebjq0H2bGwc9※※";
+    assert!(looks_like_douyin(cmd));
+    assert!(looks_like_supported_input(cmd));
+    assert!(detect_input_platforms(cmd).douyin);
+    assert_eq!(
+        extract_command_title(cmd).as_deref(),
+        Some("我们究竟需不需要万圣节？兼谈我们的节日主权")
+    );
+    assert_eq!(download_inputs(cmd), vec![cmd]);
+
+    let resolver = FakeResolver::with_redirects(HashMap::new());
+    let ResolveOutcome::Found(target) = resolve_target(cmd, &resolver).unwrap() else { panic!() };
+    assert_eq!(target.platform, Platform::Douyin);
+    assert_eq!(
+        target.id,
+        format!("{SEARCH_TARGET_PREFIX}我们究竟需不需要万圣节？兼谈我们的节日主权")
+    );
+    let ResolveOutcome::Found(direct) = resolve_target("https://www.douyin.com/article/7699999999999999163", &resolver).unwrap() else { panic!() };
+    assert_eq!(direct.platform, Platform::Douyin);
+    assert_eq!(direct.id, "7699999999999999163");
+
+    let png_bytes = b"\x89PNG\r\n\x1A\nfake-png-payload".to_vec();
+    let img_url = spawn_range_server_typed(png_bytes, "image/png", "photo.png");
+
+    let fe_data = format!(r#"{{"image_list":[{{"markdown_url":"md://img1","resize_url":{}}}]}}"#, json::quote(&img_url));
+    let article_content = r###"{"markdown":"## 引言\n\n这是**加粗**正文与 <script>alert(1)</script>。\n\n![插图](md://img1 width=800 height=600 \"现场配图\")\n\n> 独立思考"}"###;
+    let article_detail = json::parse(&format!(r#"{{
+        "aweme_id": "7699999999999999163",
+        "aweme_type": 163,
+        "create_time": 1700000000,
+        "desc": "我们究竟需不需要万圣节？兼谈我们的节日主权",
+        "author": {{"nickname": "深度观察"}},
+        "article_info": {{
+            "article_title": "我们究竟需不需要万圣节？兼谈我们的节日主权",
+            "article_content": {},
+            "fe_data": {}
+        }}
+    }}"#, json::quote(article_content), json::quote(&fe_data))).unwrap();
+
+    let parsed = parse_article(&article_detail).unwrap();
+    assert_eq!(parsed.title, "我们究竟需不需要万圣节？兼谈我们的节日主权");
+    assert_eq!(parsed.image_map.get("md://img1").map(String::as_str), Some(img_url.as_str()));
+    let preview_html = render_article_html(&parsed, &mut |u| u.to_owned());
+    assert!(preview_html.contains("<h2>引言</h2>"));
+    assert!(preview_html.contains("<strong>加粗</strong>"));
+    assert!(preview_html.contains("<figcaption>现场配图</figcaption>"));
+    assert!(preview_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    let search_json = json::parse(r#"{"status_code":0,"data":[
+        {"aweme_info":{"aweme_id":"1111111111111111111","aweme_type":0,"desc":"我们究竟需不需要万圣节 视频讨论"}},
+        {"aweme_info":{"aweme_id":"7699999999999999163","aweme_type":163,"article_info":{"article_title":"我们究竟需不需要万圣节？兼谈我们的节日主权","article_content":"{\"markdown\":\"ok\"}"}}}
+    ]}"#).unwrap();
+    assert_eq!(
+        pick_best_search_match(&search_json, "我们究竟需不需要万圣节？兼谈我们的节日主权").as_deref(),
+        Some("7699999999999999163")
+    );
+
+    struct SearchSigner {
+        search_json: JsonVal,
+        detail: JsonVal,
+    }
+    impl DouyinSigner for SearchSigner {
+        fn get_json(&mut self, base_url: &str, _: &[(&str, String)], _: &AtomicBool) -> Result<JsonVal, String> {
+            if base_url.contains("search/single") {
+                return Ok(self.search_json.clone());
+            }
+            let mut map = std::collections::BTreeMap::new();
+            map.insert("aweme_detail".to_owned(), self.detail.clone());
+            Ok(JsonVal::Obj(map))
+        }
+    }
+
+    let dir = temp_dir("dy_article");
+    let cancel = AtomicBool::new(false);
+    let opts = BatchOptions {
+        out_dir: dir.clone(),
+        base_dir: dir.clone(),
+        workers: 2,
+        whole_mix: false,
+        show_browser: false,
+        extract_subtitle: false,
+        bgm_only: false,
+        wechat_format: WechatFormat::Html,
+        xiaohongshu_mode: XiaohongshuMode::Media,
+    };
+    let s = run_batch(
+        &[cmd.to_owned()],
+        &opts,
+        &resolver,
+        || Ok(SearchSigner { search_json: search_json.clone(), detail: article_detail.clone() }),
+        &cancel,
+        |_| {},
+    ).unwrap();
+    assert_eq!(s.fail, 0);
+    assert_eq!(s.ok, 1);
+    let out_html = dir.join("我们究竟需不需要万圣节？兼谈我们的节日主权_99999163.html");
+    assert!(out_html.is_file());
+    let saved = fs::read_to_string(&out_html).unwrap();
+    assert!(saved.contains("data:image/png;base64,"));
+    assert!(saved.contains("深度观察"));
+    // Second run skips existing offline article
+    let s2 = run_batch(
+        &[cmd.to_owned()],
+        &opts,
+        &resolver,
+        || Ok(SearchSigner { search_json, detail: article_detail }),
+        &cancel,
+        |_| {},
+    ).unwrap();
+    assert_eq!(s2.skip, 1);
+    assert_eq!(s2.ok, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn input_tracker_replaces_previous_run_and_detects_duplicates() {
+    let mut tracker = InputTracker::new();
+    let link_a = "https://v.douyin.com/aaa111/";
+    let link_b = "https://v.douyin.com/bbb222/";
+    let link_c = "https://mp.weixin.qq.com/s/ccc333";
+
+    let out1 = tracker.apply_paste("", link_a, PasteSource::Button);
+    assert_eq!(out1.action, PasteAction::SetText { text: link_a.to_owned(), scroll_end: false });
+    assert!(!out1.notice_is_err);
+    assert_eq!(out1.flash, Some(PasteFlash::New));
+    assert_eq!(out1.receipt, Some(PasteReceipt::Pasted));
+
+    tracker.on_run_started(link_a);
+    assert!(!tracker.is_previous_run());
+    tracker.on_run_finished(link_a);
+    assert!(tracker.is_previous_run());
+
+    let wrapped_a = "8.46 复制打开抖音 https://v.douyin.com/aaa111/ 看看";
+    let dup = tracker.apply_paste(link_a, wrapped_a, PasteSource::Button);
+    assert_eq!(dup.action, PasteAction::KeepUnchanged);
+    assert!(dup.notice_is_err);
+    assert_eq!(dup.flash, Some(PasteFlash::Duplicate));
+    assert_eq!(dup.receipt, Some(PasteReceipt::Duplicate));
+    assert!(tracker.is_previous_run());
+
+    let rep = tracker.apply_paste(link_a, link_b, PasteSource::EditCursor { at_end: true });
+    assert_eq!(rep.action, PasteAction::SetText { text: link_b.to_owned(), scroll_end: false });
+    assert!(!rep.notice_is_err);
+    assert_eq!(rep.flash, Some(PasteFlash::New));
+    assert_eq!(rep.receipt, Some(PasteReceipt::Replaced));
+    assert!(!tracker.is_previous_run());
+
+    let app = tracker.apply_paste(link_b, link_c, PasteSource::Button);
+    assert_eq!(
+        app.action,
+        PasteAction::SetText { text: format!("{link_b}\r\n{link_c}"), scroll_end: true }
+    );
+    assert!(!app.notice_is_err);
+    assert_eq!(app.receipt, Some(PasteReceipt::Appended));
+
+    let cur_batch = format!("{link_b}\r\n{link_c}");
+    let dup_cur = tracker.apply_paste(&cur_batch, link_c, PasteSource::Button);
+    assert_eq!(dup_cur.action, PasteAction::KeepUnchanged);
+    assert!(dup_cur.notice_is_err);
+    assert_eq!(dup_cur.receipt, Some(PasteReceipt::Duplicate));
+
+    tracker.on_cleared();
+    let re_a = tracker.apply_paste("", link_a, PasteSource::Button);
+    assert_eq!(re_a.action, PasteAction::SetText { text: link_a.to_owned(), scroll_end: false });
+    assert!(re_a.notice_is_err);
+    assert!(tracker.is_previous_run());
+    assert_eq!(re_a.receipt, Some(PasteReceipt::Duplicate));
+}
+
+#[test]
+fn input_tracker_external_run_and_manual_edit_keep_expected_state() {
+    let mut tracker = InputTracker::new();
+    let link_a = "https://x.com/user/status/1234567890";
+    let link_b = "https://x.com/user/status/9876543210";
+
+    tracker.apply_paste("", link_a, PasteSource::Button);
+    tracker.on_external_run_started();
+    tracker.on_run_finished(link_a);
+    assert!(!tracker.is_previous_run());
+
+    tracker.on_run_started(link_a);
+    tracker.on_run_finished(link_a);
+    assert!(tracker.is_previous_run());
+    tracker.on_manual_edit();
+    assert!(!tracker.is_previous_run());
+    let cur = format!("{link_a}\r\n");
+    let ins = tracker.apply_paste(&cur, link_b, PasteSource::EditCursor { at_end: true });
+    assert_eq!(ins.action, PasteAction::InsertAtSelection { text: link_b.to_owned() });
+    assert!(!ins.notice_is_err);
 }

@@ -7,8 +7,9 @@ use crate::bcut;
 use crate::board::BoardEvent;
 use crate::douyin::{
     base_params, collect_mix_ids, has_images, iter_detail_bgm, iter_detail_media, pick_bgm_url,
-    DouyinSigner, DETAIL_API,
+    search_article_id, DouyinSigner, DETAIL_API,
 };
+use crate::douyin_article::{self, SEARCH_TARGET_PREFIX};
 use crate::download::{detect_audio_extension, download_file};
 use crate::json::JsonVal;
 use crate::site::{
@@ -16,6 +17,7 @@ use crate::site::{
 };
 use crate::twitter::iter_tweet_media;
 use crate::wechat::{self, WechatFormat};
+use crate::xiaohongshu::{self, XiaohongshuMode};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BatchSummary {
@@ -35,6 +37,7 @@ pub struct BatchOptions {
     pub extract_subtitle: bool,
     pub bgm_only: bool,
     pub wechat_format: WechatFormat,
+    pub xiaohongshu_mode: XiaohongshuMode,
 }
 
 pub fn run_batch<R, S, F, E>(
@@ -105,64 +108,38 @@ where
 
         let res = match target.platform {
             Platform::Douyin => process_douyin_target(
-                &target.id,
-                *index,
-                opts,
-                resolver,
-                &mut signer_slot,
-                &mut make_signer,
-                &mut seen_idx,
-                &mut summary,
-                cancelled,
-                &emit,
+                &target.id, *index, opts, resolver, &mut signer_slot,
+                &mut make_signer, &mut seen_idx, &mut summary, cancelled, &emit,
             ),
             Platform::Twitter => process_twitter_target(
-                &target.id,
-                opts,
-                resolver,
-                &mut seen_idx,
-                &mut summary,
-                cancelled,
-                &emit,
+                &target.id, opts, resolver, &mut seen_idx, &mut summary, cancelled, &emit,
             ),
-            Platform::Xiaohongshu if opts.bgm_only => {
-                Err("小红书暂不支持单独下载背景音乐，请取消「仅下载BGM」后重试。".to_owned())
-            }
-            Platform::Xiaohongshu => resolver.fetch_xiaohongshu_media(target).and_then(|items| {
-                process_media_items(
-                    &items,
-                    &target.id,
-                    target.platform,
-                    opts,
-                    &mut seen_idx,
-                    &mut summary,
-                    cancelled,
-                    &emit,
-                )
+            Platform::Xiaohongshu => resolver.fetch_xiaohongshu_note(target).and_then(|note| {
+                let mut saved_any = false;
+                if opts.xiaohongshu_mode.wants_text() {
+                    if let Some(ref txt) = note.text {
+                        let (name, size, skipped) = xiaohongshu::save_note_text(txt, &target.id, &opts.out_dir, cancelled)?;
+                        saved_any = true;
+                        record_saved(&mut summary, &emit, name, size, skipped);
+                    } else if !opts.xiaohongshu_mode.wants_media() {
+                        return Err("这条小红书笔记没有可提取的正文内容。".to_owned());
+                    }
+                }
+                if opts.xiaohongshu_mode.wants_media() {
+                    if note.items.is_empty() {
+                        if !saved_any { return Err("这条小红书笔记没有可下载的图片或视频。".to_owned()); }
+                    } else {
+                        process_media_items(&note.items, &target.id, target.platform, opts, &mut seen_idx, &mut summary, cancelled, &emit)?;
+                    }
+                }
+                Ok(())
             }),
-            Platform::Wechat if opts.bgm_only => {
-                Err("请取消「仅下载BGM」后再导出公众号文章。".to_owned())
-            }
             Platform::Wechat => wechat::export(
                 target, opts.wechat_format, &opts.base_dir, &opts.out_dir, cancelled,
                 |detail| emit(BoardEvent::ArticleStatus { detail }),
-                |name, size, skipped| {
-                    if skipped {
-                        summary.skip += 1;
-                        emit(BoardEvent::ItemSkip { name, size });
-                    } else {
-                        summary.ok += 1;
-                        emit(BoardEvent::ItemDone { name, size, live_index: None });
-                    }
-                },
+                |name, size, skipped| record_saved(&mut summary, &emit, name, size, skipped),
             ),
-            Platform::LocalMedia => process_local_media_target(
-                &target.id,
-                opts,
-                &mut summary,
-                cancelled,
-                &emit,
-            ),
+            Platform::LocalMedia => process_local_media_target(&target.id, opts, &mut summary, cancelled, &emit),
         };
 
         match res {
@@ -178,6 +155,16 @@ where
 
     emit(BoardEvent::BatchDone);
     Ok(summary)
+}
+
+fn record_saved<E: Fn(BoardEvent)>(summary: &mut BatchSummary, emit: &E, name: String, size: u64, skipped: bool) {
+    if skipped {
+        summary.skip += 1;
+        emit(BoardEvent::ItemSkip { name, size });
+    } else {
+        summary.ok += 1;
+        emit(BoardEvent::ItemDone { name, size, live_index: None });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -199,7 +186,9 @@ where
     F: FnOnce() -> Result<S, String>,
     E: Fn(BoardEvent) + Sync,
 {
-    let share_detail = if !opts.show_browser {
+    let search_query = aid.strip_prefix(SEARCH_TARGET_PREFIX);
+    let mut resolved_aid = aid.to_owned();
+    let share_detail = if search_query.is_none() && !opts.show_browser {
         resolver.fetch_douyin_share(aid).ok().flatten()
     } else {
         None
@@ -208,7 +197,7 @@ where
     let need_api_detail = match &share_detail {
         None => true,
         Some(d) if opts.bgm_only => pick_bgm_url(d).is_none(),
-        Some(d) => has_images(d),
+        Some(d) => has_images(d) || douyin_article::is_article_detail(d),
     };
     let need_signer = need_api_detail || opts.whole_mix;
 
@@ -221,10 +210,16 @@ where
                 *signer_slot = Some(factory()?);
                 emit(BoardEvent::Resolving { index: Some(index), aweme_id: aid.to_owned() });
             }
+            if let Some(q) = search_query {
+                let signer = signer_slot.as_mut().ok_or_else(|| "signer unavailable".to_owned())?;
+                resolved_aid = search_article_id(signer, q, cancelled, |detail| {
+                    emit(BoardEvent::ArticleStatus { detail });
+                })?;
+            }
             if need_api_detail {
                 let signer = signer_slot.as_mut().ok_or_else(|| "signer unavailable".to_owned())?;
                 let mut p = base_params();
-                p.push(("aweme_id", aid.to_owned()));
+                p.push(("aweme_id", resolved_aid.clone()));
                 p.push(("request_source", "600".to_owned()));
                 p.push(("origin_type", "video_page".to_owned()));
                 let j = signer.get_json(DETAIL_API, &p, cancelled)?;
@@ -239,6 +234,7 @@ where
             Err(e) if e == "cancelled" => return Err(e),
             Err(e) => {
                 let can_fallback = !opts.whole_mix
+                    && search_query.is_none()
                     && detail_opt
                         .as_ref()
                         .is_some_and(|d| !opts.bgm_only || pick_bgm_url(d).is_some());
@@ -252,6 +248,13 @@ where
     let detail = detail_opt.ok_or_else(|| {
         "未获取到作品，请确认作品公开可见，或在选项中开启「显示浏览器」重试。".to_owned()
     })?;
+    if !opts.bgm_only && douyin_article::is_article_detail(&detail) {
+        let (name, size, skipped) = douyin_article::export_article(&detail, &opts.out_dir, cancelled, |detail| {
+            emit(BoardEvent::ArticleStatus { detail });
+        })?;
+        record_saved(summary, emit, name, size, skipped);
+        return Ok(());
+    }
     let primary = if opts.bgm_only {
         iter_detail_bgm(&detail)
     } else {
@@ -273,7 +276,7 @@ where
     let primary_id = detail
         .get("aweme_id")
         .and_then(JsonVal::as_id_string)
-        .unwrap_or_else(|| aid.to_owned());
+        .unwrap_or(resolved_aid);
     process_media_items(
         &primary,
         &primary_id,
@@ -361,9 +364,6 @@ where
     R: SiteResolver,
     E: Fn(BoardEvent) + Sync,
 {
-    if opts.bgm_only {
-        return Err("X 推文没有单独的背景音乐，请取消「仅下载BGM」后下载视频。".to_owned());
-    }
     let tweet = resolver.fetch_twitter_detail(tweet_id)?;
     let items = iter_tweet_media(&tweet);
     if items.is_empty() {

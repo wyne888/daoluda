@@ -173,6 +173,8 @@ pub struct CdpSigner {
     child: Child,
     ws: WsClient,
     next_id: u64,
+    base_dir: PathBuf,
+    visible: bool,
 }
 
 impl CdpSigner {
@@ -244,7 +246,13 @@ impl CdpSigner {
                 return Err(e);
             }
         };
-        Ok(Self { child, ws, next_id: 1 })
+        Ok(Self {
+            child,
+            ws,
+            next_id: 1,
+            base_dir: base_dir.to_path_buf(),
+            visible: show_browser,
+        })
     }
 
     pub(crate) fn call(&mut self, method: &str, params_json: &str, timeout: Duration, cancelled: &AtomicBool) -> Result<JsonVal, String> {
@@ -302,6 +310,17 @@ impl Drop for CdpSigner {
 }
 
 impl DouyinSigner for CdpSigner {
+    fn reopen_visible(&mut self, cancelled: &AtomicBool) -> Result<(), String> {
+        if self.visible {
+            return Ok(());
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let fresh = Self::launch(&self.base_dir, true, cancelled)?;
+        *self = fresh;
+        Ok(())
+    }
+
     fn get_json(&mut self, base_url: &str, params: &[(&str, String)], cancelled: &AtomicBool) -> Result<JsonVal, String> {
         let qs: String = params
             .iter()

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use crate::json::{self, JsonVal};
 use crate::wechat::WechatFormat;
+use crate::xiaohongshu::XiaohongshuMode;
 
 pub const DEFAULT_SAVE_DIR: &str = r"D:\下载";
 
@@ -42,6 +43,7 @@ pub struct AppConfig {
     pub show_browser: bool,
     pub panel_expanded: bool,
     pub wechat_format: WechatFormat,
+    pub xiaohongshu_mode: XiaohongshuMode,
 }
 
 impl Default for AppConfig {
@@ -54,6 +56,7 @@ impl Default for AppConfig {
             show_browser: false,
             panel_expanded: false,
             wechat_format: WechatFormat::Html,
+            xiaohongshu_mode: XiaohongshuMode::Media,
         }
     }
 }
@@ -100,19 +103,27 @@ impl ConfigStore {
         {
             self.data.wechat_format = fmt;
         }
+        if let Some(mode) = val
+            .get("xiaohongshu_mode")
+            .and_then(JsonVal::as_str)
+            .and_then(XiaohongshuMode::from_config_str)
+        {
+            self.data.xiaohongshu_mode = mode;
+        }
         &self.data
     }
 
     pub fn save(&self) -> Result<(), String> {
         let content = format!(
-            "{{\n  \"save_dir\": {},\n  \"extract_subtitle\": {},\n  \"bgm_only\": {},\n  \"whole_mix\": {},\n  \"show_browser\": {},\n  \"panel_expanded\": {},\n  \"wechat_format\": {}\n}}\n",
+            "{{\n  \"save_dir\": {},\n  \"extract_subtitle\": {},\n  \"bgm_only\": {},\n  \"whole_mix\": {},\n  \"show_browser\": {},\n  \"panel_expanded\": {},\n  \"wechat_format\": {},\n  \"xiaohongshu_mode\": {}\n}}\n",
             json::quote(&self.data.save_dir),
             self.data.extract_subtitle,
             self.data.bgm_only,
             self.data.whole_mix,
             self.data.show_browser,
             self.data.panel_expanded,
-            json::quote(self.data.wechat_format.as_str())
+            json::quote(self.data.wechat_format.as_str()),
+            json::quote(self.data.xiaohongshu_mode.as_str())
         );
         let tmp = PathBuf::from(format!("{}.tmp", self.path.display()));
         fs::write(&tmp, content.as_bytes()).map_err(|e| e.to_string())?;
